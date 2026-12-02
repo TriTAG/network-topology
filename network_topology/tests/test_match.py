@@ -1,0 +1,79 @@
+import unittest
+import networkx as nx
+import numpy as np
+from shapely.geometry import LineString
+
+from network_topology import getMatchedRoutes, getNetworkTopology
+from network_topology.match import PriorityQueue, SequenceCache, _astar_path
+
+
+class MatchTestCase(unittest.TestCase):
+
+    def test_get_matched_routes_topology(self):
+        np.random.seed(0)
+        lines = [
+            LineString([[0, 0], [0, 300]]),
+            LineString([[0, 150], [250, 150]]),
+        ]
+        dg = getNetworkTopology(lines, turnThreshold=30, thickness=10)
+        routes = {
+            'branch': LineString([[0, 0], [0, 150], [250, 150]]),
+        }
+        matched = getMatchedRoutes(routes, dg, increment=50.0, scope=30.0)
+        path = matched['branch']
+        self.assertGreaterEqual(len(path), 2)
+        for u, v, key in path:
+            self.assertTrue(dg.has_edge(u, v, key))
+        for (_, v1, _), (u2, _, _) in zip(path[:-1], path[1:]):
+            self.assertEqual(v1, u2)
+
+    def test_get_matched_routes_multi_hop_astar(self):
+        np.random.seed(0)
+        dg = nx.MultiDiGraph()
+        coords = [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0)]
+        for idx, (x, y) in enumerate(coords):
+            dg.add_node(idx, x=x, y=y)
+        for u, v in zip(range(3), range(1, 4)):
+            geom = LineString([coords[u], coords[v]])
+            dg.add_edge(u, v, geom=geom, length=geom.length, terminal=False)
+
+        matched = getMatchedRoutes(
+            {'line': LineString([[0.0, 0.0], [300.0, 0.0]])},
+            dg,
+            increment=250.0,
+            scope=30.0,
+        )
+        self.assertEqual(matched['line'], [(0, 1, 0), (1, 2, 0), (2, 3, 0)])
+
+    def test_astar_path(self):
+        dg = nx.MultiDiGraph()
+        dg.add_node(0, x=0.0, y=0.0)
+        dg.add_node(1, x=10.0, y=0.0)
+        dg.add_node(2, x=20.0, y=0.0)
+        dg.add_edge(0, 1, length=10.0)
+        dg.add_edge(1, 2, length=10.0)
+        self.assertEqual(_astar_path(dg, 0, 2, weight='length'), [(0, 1, 0), (1, 2, 0)])
+
+    def test_sequence_cache_update_and_reverse(self):
+        cache = SequenceCache({(0, 1): (5.0, [(0, 1, 0)])})
+        self.assertIn((0, 1), cache)
+        self.assertIn((1, 0), cache)
+        self.assertEqual(cache[(1, 0)], (5.0, [(1, 0, 0)]))
+
+        cache.add([5.0, 7.0], [(1, 2, 0), (2, 3, 0)])
+        self.assertEqual(cache[(1, 3)], (12.0, [(1, 2, 0), (2, 3, 0)]))
+        self.assertEqual(cache[(3, 1)], (12.0, [(3, 2, 0), (2, 1, 0)]))
+
+    def test_priority_queue(self):
+        pq = PriorityQueue()
+        self.assertTrue(pq.empty())
+        pq.add_or_update('a', 5)
+        pq.add_or_update('b', 10)
+        pq.add_or_update('b', 1)
+        self.assertEqual(pq.pop(), 'b')
+        self.assertEqual(pq.pop(), 'a')
+        self.assertTrue(pq.empty())
+
+
+if __name__ == '__main__':
+    unittest.main()

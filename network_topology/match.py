@@ -29,8 +29,8 @@ def getMatchedRoutes(lineStrings, DG, increment=100., scope=30.):
 
 def _buildIndex(DG):
     shapeIdx = index.Index()
-    for u, v, i, data in DG.edges(data=True, keys=True):
-        shapeIdx.insert(hash((u, v, i)), data['geom'].bounds, obj=(u, v, i))
+    for idx, (u, v, i, data) in enumerate(DG.edges(data=True, keys=True)):
+        shapeIdx.insert(idx, data['geom'].bounds, obj=(u, v, i))
     return shapeIdx
 
 
@@ -170,10 +170,10 @@ def _construct_path(predecessor, s, t, DG, increment):
 
 
 def _distanceBetweenNodes(G, a, b):
-    x1 = G.node[a]['x']
-    y1 = G.node[a]['y']
-    x2 = G.node[b]['x']
-    y2 = G.node[b]['y']
+    x1 = G.nodes[a]['x']
+    y1 = G.nodes[a]['y']
+    x2 = G.nodes[b]['x']
+    y2 = G.nodes[b]['y']
     return math.sqrt((x1-x2)**2. + (y1-y2)**2.)
 
 
@@ -430,7 +430,7 @@ class PriorityQueue:
 
     def empty(self):
         """Return true if the priority queue is empty."""
-        return len(self.pq) == 0
+        return len(self.entry_finder) == 0
 
 
 class SequenceCache(dict):
@@ -474,5 +474,5 @@ class SequenceCache(dict):
         return '{}({})'.format(type(self).__name__, dictrepr)
 
     def update(self, *args, **kwargs):
-        for k, v in dict(*args, **kwargs).iteritems():
+        for k, v in dict(*args, **kwargs).items():
             self[k] = v
