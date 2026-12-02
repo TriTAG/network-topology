@@ -35,11 +35,11 @@ def getNetworkTopology(lineStrings, thickness=14.0, splitAtTeriminals=None,
     if debugFolder:
         _dumpTriangles(triangles, debugFolder)
 
-    polygons = _polygonize(triangles, big_shape)
+    polygons = _polygonize(triangles, big_shape, thickness=thickness)
     if debugFolder:
         _dumpPolygons(polygons, triangles, debugFolder)
 
-    poly_graph = _buildInitialGraph(polygons)
+    poly_graph = _buildInitialGraph(polygons, triangles, thickness=thickness)
     _tidyIntersections(poly_graph, triangles, polygons)
     skel_graph = _buildSkeletonGraph(poly_graph, triangles, polygons)
     if splitAtTeriminals:
@@ -128,8 +128,9 @@ def _triangulate(big_shape, lineStrings, thickness=14.0, minInnerPerimeter=200):
     return tri
 
 
-def _polygonize(res, big_shape):
+def _polygonize(res, big_shape, thickness=14.0):
     logger.info('Removing internal nodes')
+    max_perim = 8.0 * thickness
     interior_pts = {}
     for i, v in enumerate(res['vertex_markers']):
         if v == 0:
@@ -161,6 +162,22 @@ def _polygonize(res, big_shape):
                 if neighbour not in poly and len(shape_graph[neighbour]) != 1:
                     pt = neighbour
                     break
+        if len(poly) >= 4:
+            coords = [list(res['vertices'][v]) for v in poly]
+            poly_geom = Polygon(coords)
+            if poly_geom.is_valid and poly_geom.length > max_perim:
+                n = len(poly)
+                sub_in = {
+                    'vertices': coords,
+                    'segments': [[i, (i + 1) % n] for i in range(n)],
+                }
+                sub_out = triangulate(sub_in, 'p')
+                if len(sub_out['vertices']) == n:
+                    for a, b, c in sub_out['triangles']:
+                        tc = Polygon([coords[a], coords[b], coords[c]]).centroid
+                        if poly_geom.contains(tc):
+                            polys.append([poly[a], poly[b], poly[c]])
+                    continue
         polys.append(poly)
     remaining_triangles = [list(vs) for i, vs in enumerate(res['triangles'])
                            if i not in connectivity_graph]
@@ -201,7 +218,7 @@ def _mergeShapes(cluster, TG, polys):
             TG.remove_node(shape)
 
 
-def _buildInitialGraph(polys):
+def _buildInitialGraph(polys, res=None, thickness=14.0):
     logger.info('Build polygon graph')
     edge_tri = {}
     TG = nx.Graph()
@@ -215,9 +232,24 @@ def _buildInitialGraph(polys):
         edges[n1, n2].append(tri)
 
     for i, t in enumerate(polys):
+        if len(t) < 3:
+            continue
         for t1, t2 in zip(t[:-1], t[1:]):
             add_edge(t1, t2, i, edge_tri, TG)
         add_edge(t[0], t[-1], i, edge_tri, TG)
+
+    if res is not None:
+        max_ear_area = thickness * thickness * 1.2
+        changed = True
+        while changed:
+            changed = False
+            for leaf in [n for n in list(TG.nodes()) if TG.degree(n) == 1]:
+                nbr = next(iter(TG[leaf]))
+                if TG.degree(nbr) >= 3 and len(polys[leaf]) >= 3:
+                    area = Polygon([res['vertices'][v] for v in polys[leaf]]).area
+                    if area < max_ear_area:
+                        _mergeShapes([nbr, leaf], TG, polys)
+                        changed = True
 
     # Collapse internal edges
     central_shapes = [t for t in TG.nodes() if len(TG[t]) > 2]
@@ -349,13 +381,15 @@ def _insertAtTerminals(G, points):
     logger.info('Inserting terminal nodes')
     node_idx = G.graph['index']
     terminals = []
-    #for lid, ls in enumerate(lineStrings):
-    #    for i in [0, -1]:
-    #        point = ls.coords[i]
     for i, point in enumerate(points):
-            nearest = list(node_idx.nearest(point.bounds, num_results=1))[0]
-            pid = -float(i) #-float(lid) + 0.1 * i
-            terminals.append((pid, point, nearest))
+        nearest = list(node_idx.nearest(point.bounds, num_results=1))[0]
+        dx = point.x - G.nodes[nearest]['x']
+        dy = point.y - G.nodes[nearest]['y']
+        if dx * dx + dy * dy < 1e-6:
+            G.nodes[nearest]['terminal'] = True
+            continue
+        pid = -float(i) - 1.0
+        terminals.append((pid, point, nearest))
     for pid, point, nearest in terminals:
         G.add_node(pid, x=point.x, y=point.y, terminal=True)
         _insertEdge(G, pid, nearest, terminal=True)

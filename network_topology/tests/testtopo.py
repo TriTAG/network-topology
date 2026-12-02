@@ -48,6 +48,24 @@ class FullTestCase(unittest.TestCase):
         terminal_nodes = [n for n, d in ntI.nodes(data=True) if d.get('terminal')]
         self.assertGreaterEqual(len(terminal_nodes), 1)
 
+    def test_wide_parallel_corridor_perpendicular_crossing(self):
+        # Two closely spaced parallel east-west lines form a wide merged ribbon
+        # west of x=0, crossed perpendicularly at x=0 by a north-south line.
+        lines = [
+            LineString([[-250, 0], [150, 0]]),
+            LineString([[-250, -7], [0, -7], [0, -150]]),
+            LineString([[0, -150], [0, 150]]),
+        ]
+        G = getNetworkTopology(lines, thickness=8.0, minInnerPerimeter=150, turnThreshold=10.0)
+        junctions = [
+            (d['x'], d['y'])
+            for n, d in G.nodes(data=True)
+            if G.degree(n) >= 6
+        ]
+        self.assertTrue(junctions, 'expected a crossing junction node')
+        min_dist = min((x * x + y * y) ** 0.5 for x, y in junctions)
+        self.assertLess(min_dist, 15.0, f'crossing node drifted away from intersection: {junctions}')
+
     def setUp(self):
         self.P = [LineString([[0, 0], [0, 100]]),
                   LineString([[0, 50], [25, 75], [0, 100]])]
