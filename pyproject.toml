@@ -40,3 +40,4 @@ packages = ["network_topology"]
 
 [tool.pytest.ini_options]
 testpaths = ["network_topology/tests"]
+python_files = ["test*.py"]

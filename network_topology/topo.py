@@ -3,7 +3,7 @@
 import networkx as nx
 from triangle import triangulate
 from shapely.geometry import LineString, Point, Polygon, MultiPolygon, mapping
-from shapely.ops import cascaded_union
+from shapely.ops import unary_union
 from itertools import combinations
 import numpy as np
 import random
@@ -25,6 +25,7 @@ def getNetworkTopology(lineStrings, thickness=14.0, splitAtTeriminals=None,
                        turnThreshold=20.0, minInnerPerimeter=200,
                        debugFolder=None):
     """Generate a bidirectional graph of the topology created by the lines."""
+    lineStrings = list(lineStrings)
     # Make buffered shape
     big_shape = _makeBufferedShape(lineStrings, thickness, minInnerPerimeter)
     if debugFolder:
@@ -54,12 +55,12 @@ def _makeBufferedShape(lineStrings, thickness=14.0, minInnerPerimeter=200):
     bufferedShapes = []
     buf = thickness / 2.0
     for ls in lineStrings:
-        bufferedShapes.append(ls.buffer(buf, resolution=2, join_style=3))
-    big_shape = cascaded_union(bufferedShapes)
+        bufferedShapes.append(ls.buffer(buf, quad_segs=2, join_style=3))
+    big_shape = unary_union(bufferedShapes)
     if big_shape.geom_type == 'MultiPolygon':
-        filled_shape = MultiPolygon([[g.exterior.coords,
-                                     [ring.coords for ring in g.interiors
-                                      if ring.length > minInnerPerimeter]]
+        filled_shape = MultiPolygon([Polygon(g.exterior.coords,
+                                             [ring.coords for ring in g.interiors
+                                              if ring.length > minInnerPerimeter])
                                      for g in big_shape.geoms])
     else:
         filled_shape = Polygon(big_shape.exterior.coords,
@@ -154,7 +155,7 @@ def _polygonize(res, big_shape):
                     shape_graph.add_edge(v1, v2)
 
         poly = []
-        pt = shape_graph.nodes().keys()[0]
+        pt = next(iter(shape_graph.nodes()))
         while pt not in poly:
             poly.append(pt)
             for neighbour in shape_graph.neighbors(pt):
@@ -182,7 +183,7 @@ def _mergeShapes(cluster, TG, polys):
             else:
                 combined_graph.add_edge(p1, p2)
     poly = []
-    pt = combined_graph.nodes().keys()[0]
+    pt = next(iter(combined_graph.nodes()))
     while pt not in poly:
         poly.append(pt)
         for neighbour in combined_graph.neighbors(pt):
@@ -195,7 +196,7 @@ def _mergeShapes(cluster, TG, polys):
     for shape in cluster[1:]:
         polys[shape] = []
         if shape in TG:
-            for n, d in TG[shape].iteritems():
+            for n, d in TG[shape].items():
                 if n != base:
                     TG.add_edge(base, n, **d)
             TG.remove_node(shape)
@@ -247,10 +248,10 @@ def _tidyIntersections(TG, res, polys):
             x = 0.5 * M12/M11
             y = -0.5 * M13/M11
             r2 = M14/M11 + x*x + y*y
-            TG.node[node]['centroid'] = [x, y]
+            TG.nodes[node]['centroid'] = [x, y]
             centroid = Point(x,y)
 
-            for neighbour, data in TG[node].iteritems():
+            for neighbour, data in TG[node].items():
                 points = list(polys[neighbour])
                 poly = Polygon([res['vertices'][p] for p in points])
                 points.remove(data['v1'])
@@ -286,8 +287,8 @@ def _makeKey(t1, t2):
 
 
 def _normalVector(G, n1, n2):
-    ux = G.node[n1]['x'] - G.node[n2]['x']
-    uy = G.node[n1]['y'] - G.node[n2]['y']
+    ux = G.nodes[n1]['x'] - G.nodes[n2]['x']
+    uy = G.nodes[n1]['y'] - G.nodes[n2]['y']
     dist = max(np.sqrt(ux*ux + uy*uy), 1e-18)
     ux /= dist
     uy /= dist
@@ -322,8 +323,8 @@ def _buildSkeletonGraph(TG, res, polys):
             for e1, e2 in combinations(pairs, 2):
                 _insertEdge(G, e1, e2)
         else:  # if len(TG[t]) != 2:
-            if 'centroid' in TG.node[t]:
-                x, y = TG.node[t]['centroid']
+            if 'centroid' in TG.nodes[t]:
+                x, y = TG.nodes[t]['centroid']
             elif len(polys[t]) > 2:
                 # calc centroid & add to graph
                 poly = Polygon([list(res['vertices'][v])
@@ -367,10 +368,10 @@ def _simplifyGraph(G, turnThreshold=20.0, simplifyTolerance=0):
     threshold = np.cos(turnThreshold/180.0*np.pi)
     for node in G.nodes():
         if node not in DG:
-            DG.add_node(node, x=G.node[node]['x'], y=G.node[node]['y'])
+            DG.add_node(node, x=G.nodes[node]['x'], y=G.nodes[node]['y'])
         else:
-            DG.node[node]['x'] = G.node[node]['x']
-            DG.node[node]['y'] = G.node[node]['y']
+            DG.nodes[node]['x'] = G.nodes[node]['x']
+            DG.nodes[node]['y'] = G.nodes[node]['y']
         if len(G[node]) == 2:
             normals = []
             for neighbour in G[node]:
@@ -378,15 +379,15 @@ def _simplifyGraph(G, turnThreshold=20.0, simplifyTolerance=0):
                 normals.append(n)
             dp = -(normals[0][0] * normals[1][0] +
                    normals[0][1] * normals[1][1])
-            DG.node[node]['turn'] = dp < threshold
-        if 'terminal' in G.node[node]:
-            DG.node[node]['terminal'] = True
+            DG.nodes[node]['turn'] = dp < threshold
+        if 'terminal' in G.nodes[node]:
+            DG.nodes[node]['terminal'] = True
         for neighbour in G[node]:
             DG.add_edge(node, neighbour, nnodes=[node, neighbour],
                         terminal=G[node][neighbour]['terminal'])
     to_remove = []
     for node in DG.nodes():
-        if len(DG.edges(node)) == 2 and not DG.node[node]['turn'] and node not in DG.neighbors(node):
+        if len(DG.edges(node)) == 2 and not DG.nodes[node]['turn'] and node not in DG.neighbors(node):
             (x, n1), (x, n2) = DG.edges(node)
             if DG[node][n1][0]['terminal'] or DG[node][n2][0]['terminal']:
                 continue
@@ -405,12 +406,12 @@ def _simplifyGraph(G, turnThreshold=20.0, simplifyTolerance=0):
     for s, t, data in DG.edges(data=True):
         coords = []
         for node in data['nnodes']:
-            coords.append((G.node[node]['x'], G.node[node]['y']))
+            coords.append((G.nodes[node]['x'], G.nodes[node]['y']))
         ls = LineString(coords).simplify(simplifyTolerance)
         data['geom'] = ls
         data['length'] = ls.length
     for node, data in DG.nodes(data=True):
-        data['geom'] = Point(G.node[node]['x'], G.node[node]['y'])
+        data['geom'] = Point(G.nodes[node]['x'], G.nodes[node]['y'])
     logger.info('Simplificaiton complete')
     return DG
 
