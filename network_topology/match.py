@@ -155,15 +155,15 @@ def _construct_path(predecessor, s, t, DG, increment):
         prev = predecessor[cur]
     sequence = [(u, v, i) for u, v, i in sequence if not DG[u][v][i]['terminal']]
 
-    duplicates = []
+    duplicates = set()
     lastIndex = -10
     for i, (s1, s2) in enumerate(zip(sequence[:-1], sequence[1:])):
         if i == lastIndex:
             continue
-        if s1[0] == s2[1] and s1[2] == s2[2]:
+        if s1[0] == s2[1] and s1[1] == s2[0] and s1[2] == s2[2]:
             if DG[s1[0]][s1[1]][s1[2]]['geom'].length < increment*4.:
-                duplicates.append(i)
-                duplicates.append(i+1)
+                duplicates.add(i)
+                duplicates.add(i+1)
                 lastIndex = i + 1
 
     return [p for i, p in enumerate(sequence) if i not in duplicates]
@@ -380,6 +380,7 @@ class Candidate:
                     distances.append(self.DG[u][v][i]['length'])
             except nx.NetworkXException:
                 distances = [float('inf')]
+            sumDistance = sum(distances)
             #cache[index] = sumDistance, edgeSequence
             cache.add(distances, edgeSequence)
         return sumDistance + terminalDistance, len(edgeSequence) + 1

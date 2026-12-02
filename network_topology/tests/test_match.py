@@ -1,10 +1,10 @@
 import unittest
 import networkx as nx
 import numpy as np
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Point
 
 from network_topology import getMatchedRoutes, getNetworkTopology
-from network_topology.match import PriorityQueue, SequenceCache, _astar_path
+from network_topology.match import Candidate, PriorityQueue, SequenceCache, _astar_path
 
 
 class MatchTestCase(unittest.TestCase):
@@ -73,6 +73,33 @@ class MatchTestCase(unittest.TestCase):
         self.assertEqual(pq.pop(), 'b')
         self.assertEqual(pq.pop(), 'a')
         self.assertTrue(pq.empty())
+
+    def test_route_distance_to_uncached_multi_hop_and_unreachable(self):
+        dg = nx.MultiDiGraph()
+        coords = [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0), (400.0, 0.0)]
+        for idx, (x, y) in enumerate(coords):
+            dg.add_node(idx, x=x, y=y)
+        for u, v in [(0, 1), (1, 2), (2, 3)]:
+            geom = LineString([coords[u], coords[v]])
+            dg.add_edge(u, v, geom=geom, length=geom.length, terminal=False)
+        # Disconnected edge (3, 4) vs (0, 1) -> (2, 3)
+        geom34 = LineString([coords[3], coords[4]])
+        dg.add_edge(3, 4, geom=geom34, length=geom34.length, terminal=False)
+        dg.add_node(5, x=0.0, y=500.0)
+        dg.add_node(6, x=100.0, y=500.0)
+        geom56 = LineString([(0.0, 500.0), (100.0, 500.0)])
+        dg.add_edge(5, 6, geom=geom56, length=geom56.length, terminal=False)
+
+        cache = SequenceCache()
+        c0 = Candidate(dg, segment=(0, 1, 0), measurement=Point(50.0, 0.0))
+        c2 = Candidate(dg, segment=(2, 3, 0), measurement=Point(250.0, 0.0))
+        dist, hops = c0._route_distance_to(c2, cache)
+        self.assertAlmostEqual(dist, 200.0)
+        self.assertEqual(hops, 2)
+
+        c_iso = Candidate(dg, segment=(5, 6, 0), measurement=Point(50.0, 500.0))
+        dist_inf, _ = c0._route_distance_to(c_iso, cache)
+        self.assertEqual(dist_inf, float('inf'))
 
 
 if __name__ == '__main__':
