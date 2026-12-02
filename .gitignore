@@ -1,6 +1,9 @@
-
 *.pyc
+__pycache__/
+.venv/
+.pytest_cache/
 
 dist/*
+build/
 
-network_topology.egg-info/*
+*.egg-info/

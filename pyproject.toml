@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "network-topology"
+version = "0.2.1"
+description = "Simplify overlapping lines into a single graph"
+readme = "README.md"
+license = {text = "BSD-3-Clause"}
+requires-python = ">=3.9"
+authors = [
+    {name = "Mike Boos", email = "mike.boos@tritag.ca"},
+]
+classifiers = [
+    "License :: OSI Approved :: BSD License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "shapely>=1.8",
+    "triangle",
+    "networkx>=2.4",
+    "numpy",
+    "rtree",
+    "pyproj>=2.6",
+]
+
+[project.urls]
+Homepage = "https://github.com/TriTAG/network-topology"
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["network_topology"]
+
+[tool.pytest.ini_options]
+testpaths = ["network_topology/tests"]
