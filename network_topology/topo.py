@@ -11,8 +11,7 @@ from rtree import index
 import logging
 import json
 import pyproj
-from shapely.ops import transform
-from functools import partial
+import shapely
 import os
 
 logger = logging.getLogger('network-topology')
@@ -416,50 +415,64 @@ def _simplifyGraph(G, turnThreshold=20.0, simplifyTolerance=0):
     return DG
 
 
+def _utm_proj(lon_like):
+    zone = (int((lon_like + 180) / 6) % 60) + 1
+    return pyproj.Proj(proj='utm', zone=zone, ellps='WGS84')
+
+
+def _write_polygon_geojson(vertex_groups, triangles, utm_proj, path):
+    features = []
+    for vs in vertex_groups:
+        coord_list = [
+            list(utm_proj(*triangles['vertices'][v], inverse=True))
+            for v in vs
+        ]
+        if not coord_list:
+            continue
+        features.append({
+            "type": "Feature",
+            "properties": {'stroke-opacity': 0.25},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [coord_list],
+            },
+        })
+    data = {"type": "FeatureCollection", "features": features}
+    with open(path, 'w') as fp:
+        json.dump(data, fp)
+
+
 def _dumpBigShape(big_shape, debugFolder):
-    zone = (int((big_shape.exterior.coords[0][0] + 180)/6) % 60) + 1
-    utm17 = pyproj.Proj(proj='utm', zone=zone, ellps='WGS84')
-    google = pyproj.Proj(init='epsg:4326')
-    project = partial(pyproj.transform, utm17, google)
+    first_geom = big_shape.geoms[0] if big_shape.geom_type == 'MultiPolygon' else big_shape
+    utm_proj = _utm_proj(first_geom.exterior.coords[0][0])
+    transformer = pyproj.Transformer.from_crs(
+        utm_proj.crs, "EPSG:4326", always_xy=True
+    )
+    projected = shapely.transform(
+        big_shape,
+        lambda coords: np.column_stack(
+            transformer.transform(coords[:, 0], coords[:, 1])
+        ),
+    )
     with open(os.path.join(debugFolder, 'bigshape.geojson'), 'w') as fp:
-        json.dump(mapping(transform(project, big_shape)), fp)
+        json.dump(mapping(projected), fp)
 
 
 def _dumpTriangles(triangles, debugFolder):
-    zone = (int((triangles['vertices'][0][0] + 180)/6) % 60) + 1
-    utm17 = pyproj.Proj(proj='utm', zone=zone, ellps='WGS84')
-    features = []
-    for vs in triangles['triangles']:
-        coord_list = [list(utm17(inverse=True,
-                                 *triangles['vertices'][v])) for v in vs]
-        features.append({"type": "Feature",
-                         "properties": {'stroke-opacity': 0.25},
-                         "geometry": {
-                            "type": "Polygon",
-                            "coordinates": [coord_list]
-                         }})
-    data = {"type": "FeatureCollection",
-            "features": features}
-    with open(os.path.join(debugFolder, 'triangles.geojson'), 'w') as fp:
-        json.dump(data, fp)
+    utm_proj = _utm_proj(triangles['vertices'][0][0])
+    _write_polygon_geojson(
+        triangles['triangles'],
+        triangles,
+        utm_proj,
+        os.path.join(debugFolder, 'triangles.geojson'),
+    )
 
 
 def _dumpPolygons(polygons, triangles, debugFolder):
-    zone = (int((triangles['vertices'][0][0] + 180)/6) % 60) + 1
-    utm17 = pyproj.Proj(proj='utm', zone=zone, ellps='WGS84')
-    features = []
-    for vs in polygons:
-        coord_list = [list(utm17(inverse=True,
-                      *triangles['vertices'][v])) for v in vs]
-        if not coord_list:
-            continue
-        features.append({"type": "Feature",
-                         "properties": {'stroke-opacity': 0.25},
-                         "geometry": {
-                            "type": "Polygon",
-                            "coordinates": [coord_list]
-                         }})
-    data = {"type": "FeatureCollection",
-            "features": features}
-    with open(os.path.join(debugFolder, 'polygons.geojson'), 'w') as fp:
-        json.dump(data, fp)
+    utm_proj = _utm_proj(triangles['vertices'][0][0])
+    _write_polygon_geojson(
+        polygons,
+        triangles,
+        utm_proj,
+        os.path.join(debugFolder, 'polygons.geojson'),
+    )

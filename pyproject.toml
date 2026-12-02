@@ -21,7 +21,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "shapely>=1.8",
+    "shapely>=2.0",
     "triangle",
     "networkx>=2.4",
     "numpy",

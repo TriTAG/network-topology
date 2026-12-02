@@ -1,6 +1,9 @@
+import json
+import os
+import tempfile
 import unittest
 from network_topology import getNetworkTopology
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Point
 
 class FullTestCase(unittest.TestCase):
 
@@ -23,6 +26,27 @@ class FullTestCase(unittest.TestCase):
         ntP = getNetworkTopology(self.P, turnThreshold=30, thickness=10, minInnerPerimeter=1)
         self.assertEqual(len(ntP), 5, 'incorrect number of nodes')
         self.assertEqual(len(ntP.edges()), 10, 'incorrect number of edges')
+
+    def test_generator_input(self):
+        ntX = getNetworkTopology((ls for ls in self.X), turnThreshold=90)
+        self.assertEqual(len(ntX), 5, 'incorrect number of nodes')
+        self.assertEqual(len(ntX.edges()), 8, 'incorrect number of edges')
+
+    def test_debug_folder_geojson(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            getNetworkTopology(self.X, turnThreshold=90, debugFolder=tmpdir)
+            for filename in ('bigshape.geojson', 'triangles.geojson', 'polygons.geojson'):
+                path = os.path.join(tmpdir, filename)
+                self.assertTrue(os.path.isfile(path))
+                with open(path) as fp:
+                    data = json.load(fp)
+                self.assertIn('type', data)
+
+    def test_split_at_terminals(self):
+        terminals = [Point(0, 0), Point(100, 100)]
+        ntI = getNetworkTopology(self.I, turnThreshold=90, splitAtTeriminals=terminals)
+        terminal_nodes = [n for n, d in ntI.nodes(data=True) if d.get('terminal')]
+        self.assertGreaterEqual(len(terminal_nodes), 1)
 
     def setUp(self):
         self.P = [LineString([[0, 0], [0, 100]]),
