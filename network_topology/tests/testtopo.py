@@ -66,6 +66,31 @@ class FullTestCase(unittest.TestCase):
         min_dist = min((x * x + y * y) ** 0.5 for x, y in junctions)
         self.assertLess(min_dist, 15.0, f'crossing node drifted away from intersection: {junctions}')
 
+    def test_merge_gap_joins_parallel_corridors(self):
+        # Two 300 m parallel corridors 12 m apart: with thickness=8.0 their
+        # 4 m buffers leave a 4 m gap, so they stay separate unless mergeGap
+        # bridges the narrow sliver between them.
+        lines = [
+            LineString([[0, 0], [300, 0]]),
+            LineString([[0, 12], [300, 12]]),
+        ]
+        G_sep = getNetworkTopology(lines, thickness=8.0, turnThreshold=90, mergeGap=0.0)
+        long_sep = [d for _, _, d in G_sep.edges(data=True) if d['length'] > 200]
+        self.assertEqual(len(long_sep), 4)  # 2 separate bidirectional corridors
+
+        G_merged = getNetworkTopology(lines, thickness=8.0, turnThreshold=90, mergeGap=24.0)
+        long_merged = [d for _, _, d in G_merged.edges(data=True) if d['length'] > 200]
+        self.assertEqual(len(long_merged), 2)  # 1 merged bidirectional corridor
+
+    def test_merge_gap_preserves_distinct_corridors(self):
+        # Parallel corridors 40 m apart exceed mergeGap=24.0 and stay separate.
+        lines = [
+            LineString([[0, 0], [300, 0]]),
+            LineString([[0, 40], [300, 40]]),
+        ]
+        G = getNetworkTopology(lines, thickness=8.0, turnThreshold=90, mergeGap=24.0)
+        self.assertEqual(len(G.edges()), 4)
+
     def setUp(self):
         self.P = [LineString([[0, 0], [0, 100]]),
                   LineString([[0, 50], [25, 75], [0, 100]])]

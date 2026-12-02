@@ -22,11 +22,18 @@ logger.addHandler(ch)
 
 def getNetworkTopology(lineStrings, thickness=14.0, splitAtTeriminals=None,
                        turnThreshold=20.0, minInnerPerimeter=200,
-                       debugFolder=None):
-    """Generate a bidirectional graph of the topology created by the lines."""
+                       debugFolder=None, mergeGap=0.0):
+    """Generate a bidirectional graph of the topology created by the lines.
+
+    ``mergeGap`` (metres, 0 disables) joins corridors that run side by side
+    with a narrow gap between them -- e.g. a rail line beside a road -- so they
+    become a single edge instead of two parallel ones.  See
+    ``_fillNarrowGaps``.
+    """
     lineStrings = list(lineStrings)
     # Make buffered shape
-    big_shape = _makeBufferedShape(lineStrings, thickness, minInnerPerimeter)
+    big_shape = _makeBufferedShape(lineStrings, thickness, minInnerPerimeter,
+                                   mergeGap=mergeGap)
     if debugFolder:
         _dumpBigShape(big_shape, debugFolder)
 
@@ -49,13 +56,46 @@ def getNetworkTopology(lineStrings, thickness=14.0, splitAtTeriminals=None,
     return graph
 
 
-def _makeBufferedShape(lineStrings, thickness=14.0, minInnerPerimeter=200):
+def _fillNarrowGaps(shape, mergeGap):
+    """Fill long, narrow slivers between corridors that run side by side.
+
+    A morphological closing of radius ``mergeGap / 2`` finds every gap
+    narrower than ``mergeGap``.  Only the gap pieces that are thin strips
+    (mean width at most ``mergeGap / 4``) are filled; compact gaps such as the
+    space inside terminal loops or between the arms of an intersection are
+    left open so that their topology is preserved.
+    """
+    r = mergeGap / 2.0
+    closed = shape.buffer(r, quad_segs=2, join_style=2).buffer(
+        -r, quad_segs=2, join_style=2)
+    gaps = closed.difference(shape)
+    if gaps.is_empty:
+        return shape
+    maxWidth = mergeGap / 4.0
+    fill = []
+    for g in getattr(gaps, 'geoms', [gaps]):
+        if g.geom_type != 'Polygon' or g.area <= 0:
+            continue
+        meanWidth = 2.0 * g.area / g.exterior.length
+        if meanWidth <= maxWidth:
+            # grow slightly so the filled strip fuses with both corridors
+            fill.append(g.buffer(0.01, join_style=2))
+    if not fill:
+        return shape
+    logger.info('Merging %d narrow corridor gaps', len(fill))
+    return unary_union([shape] + fill)
+
+
+def _makeBufferedShape(lineStrings, thickness=14.0, minInnerPerimeter=200,
+                       mergeGap=0.0):
     logger.info('Creating buffered shape')
     bufferedShapes = []
     buf = thickness / 2.0
     for ls in lineStrings:
         bufferedShapes.append(ls.buffer(buf, quad_segs=2, join_style=3))
     big_shape = unary_union(bufferedShapes)
+    if mergeGap and mergeGap > 0:
+        big_shape = _fillNarrowGaps(big_shape, mergeGap)
     if big_shape.geom_type == 'MultiPolygon':
         filled_shape = MultiPolygon([Polygon(g.exterior.coords,
                                              [ring.coords for ring in g.interiors
