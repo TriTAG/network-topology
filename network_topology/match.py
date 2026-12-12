@@ -81,14 +81,15 @@ def _findCandidatePoints(DG, shapeIdx, lineString, increment=100., scope=30.):
     points.append((Point(lineString.coords[-1]),
                    _getDirection(lineString, totalLength)))
 
-    firstLast = points[::len(points)-1]
-    for p, pdir in points:
+    last_idx = len(points) - 1
+    for pt_idx, (p, pdir) in enumerate(points):
+        is_endpoint = pt_idx == 0 or pt_idx == last_idx
         nextRound = []
         for item in shapeIdx.intersection((p.x-scope, p.y-scope,
                                            p.x+scope, p.y+scope),
                                           objects=True):
             u, v, i = item.object
-            if DG[u][v][i]['terminal'] and p not in firstLast:
+            if DG[u][v][i]['terminal'] and not is_endpoint:
                 continue
             candidate = Candidate(DG, segment=item.object, measurement=p)
             if candidate.distance < scope:

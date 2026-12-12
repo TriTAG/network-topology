@@ -4,7 +4,14 @@ import numpy as np
 from shapely.geometry import LineString, Point
 
 from network_topology import getMatchedRoutes, getNetworkTopology
-from network_topology.match import Candidate, PriorityQueue, SequenceCache, _astar_path
+from network_topology.match import (
+    Candidate,
+    PriorityQueue,
+    SequenceCache,
+    _astar_path,
+    _buildIndex,
+    _findCandidatePoints,
+)
 
 
 class MatchTestCase(unittest.TestCase):
@@ -100,6 +107,43 @@ class MatchTestCase(unittest.TestCase):
         c_iso = Candidate(dg, segment=(5, 6, 0), measurement=Point(50.0, 500.0))
         dist_inf, _ = c0._route_distance_to(c_iso, cache)
         self.assertEqual(dist_inf, float('inf'))
+
+    def test_terminal_edges_allowed_only_at_endpoints(self):
+        np.random.seed(0)
+        dg = nx.MultiDiGraph()
+        coords = [(0.0, 0.0), (50.0, 0.0), (250.0, 0.0), (300.0, 0.0)]
+        for idx, (x, y) in enumerate(coords):
+            dg.add_node(idx, x=x, y=y)
+        # Terminal spur at start (0->1), road in middle (1->2), terminal spur at end (2->3),
+        # plus an interior terminal spur at midpoint (4->5)
+        dg.add_node(4, x=140.0, y=0.0)
+        dg.add_node(5, x=160.0, y=0.0)
+        for u, v, is_term in [
+            (0, 1, True),
+            (1, 2, False),
+            (2, 3, True),
+            (4, 5, True),
+        ]:
+            geom = LineString([
+                (dg.nodes[u]['x'], dg.nodes[u]['y']),
+                (dg.nodes[v]['x'], dg.nodes[v]['y']),
+            ])
+            dg.add_edge(u, v, geom=geom, length=geom.length, terminal=is_term)
+
+        idx = _buildIndex(dg)
+        ls = LineString([(0.0, 0.0), (300.0, 0.0)])
+        adj, s, t = _findCandidatePoints(dg, idx, ls, increment=70.0, scope=30.0)
+
+        start_segments = {c.segment for c in adj[s]}
+        self.assertIn((0, 1, 0), start_segments)
+
+        end_segments = {
+            c.segment for c, nxt in adj.items() if t in nxt
+        }
+        self.assertIn((2, 3, 0), end_segments)
+
+        all_segments = {c.segment for c in adj if c.segment is not None}
+        self.assertNotIn((4, 5, 0), all_segments)
 
 
 if __name__ == '__main__':
