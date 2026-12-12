@@ -4,8 +4,8 @@ import math
 from itertools import count
 from heapq import heappush, heappop
 import networkx as nx
-from rtree import index
 from shapely.geometry import Point
+from shapely.strtree import STRtree
 import numpy as np
 import logging
 
@@ -30,18 +30,24 @@ def getMatchedRoutes(lineStrings, DG, increment=100., scope=30.):
 
 
 def _buildIndex(DG):
-    shapeIdx = index.Index()
-    for idx, (u, v, i, data) in enumerate(DG.edges(data=True, keys=True)):
-        shapeIdx.insert(idx, data['geom'].bounds, obj=(u, v, i))
-    return shapeIdx
+    edges = []
+    geoms = []
+    for u, v, i, data in DG.edges(data=True, keys=True):
+        geom = data['geom']
+        length = data.get('length', geom.length)
+        edges.append((u, v, i, geom, length, bool(data.get('terminal', False))))
+        geoms.append(geom)
+    return STRtree(geoms), edges
 
 
-def _getDirection(line, distance):
-    if distance == line.length:
+def _getDirection(line, distance, length=None):
+    if length is None:
+        length = line.length
+    if distance == length:
         n1 = 1. - 1e-9
         n2 = 1.
     else:
-        n1 = distance / line.length
+        n1 = distance / length
         n2 = n1 + 1e-9
     p1 = line.interpolate(n1, normalized=True)
     p2 = line.interpolate(n2, normalized=True)
@@ -83,19 +89,26 @@ def _findCandidatePoints(DG, shapeIdx, lineString, increment=100., scope=30.):
     points.append((Point(lineString.coords[-1]),
                    _getDirection(lineString, totalLength)))
 
+    tree, edges = shapeIdx
     last_idx = len(points) - 1
     for pt_idx, (p, pdir) in enumerate(points):
         is_endpoint = pt_idx == 0 or pt_idx == last_idx
         nextRound = []
-        for item in shapeIdx.intersection((p.x-scope, p.y-scope,
-                                           p.x+scope, p.y+scope),
-                                          objects=True):
-            u, v, i = item.object
-            if DG[u][v][i]['terminal'] and not is_endpoint:
+        for edge_idx in tree.query(p, predicate='dwithin', distance=scope):
+            u, v, i, geom, length, is_terminal = edges[edge_idx]
+            if is_terminal and not is_endpoint:
                 continue
-            candidate = Candidate(DG, segment=item.object, measurement=p)
-            if candidate.distance < scope:
-                sdir = _getDirection(DG[u][v][i]['geom'], candidate.offset)
+            dist = geom.distance(p)
+            if dist < scope:
+                candidate = Candidate(
+                    DG,
+                    segment=(u, v, i),
+                    measurement=p,
+                    geom=geom,
+                    length=length,
+                    distance=dist,
+                )
+                sdir = _getDirection(geom, candidate.offset, length=length)
                 if np.dot(pdir, sdir) >= 0:
                     nextRound.append(candidate)
         if nextRound:
@@ -310,7 +323,7 @@ class Candidate:
     """Class for candidate segment."""
 
     def __init__(self, DG, segment=None, measurement=None,
-                 start=False, end=False):
+                 start=False, end=False, geom=None, length=None, distance=None):
         """Initialize."""
         self.start = start
         self.end = end
@@ -318,10 +331,16 @@ class Candidate:
         self.segment = segment
         self.DG = DG
         if segment:
-            geom = DG.get_edge_data(*segment)['geom']
+            if geom is None:
+                data = DG.get_edge_data(*segment)
+                geom = data['geom']
+                if length is None:
+                    length = data.get('length', geom.length)
+            elif length is None:
+                length = geom.length
             self.offset = geom.project(measurement)
-            self.distance = geom.distance(measurement)
-            self.remaining = geom.length - self.offset
+            self.distance = geom.distance(measurement) if distance is None else distance
+            self.remaining = length - self.offset
             self.hash = hash((self.segment, self.offset))
         else:
             self.distance = 0
