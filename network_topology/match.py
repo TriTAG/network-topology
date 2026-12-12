@@ -225,15 +225,15 @@ class GraphRouter:
         return delta * INVERSE_BETA
 
 
-def getMatchedRoutes(lineStrings, DG, increment=100., scope=30.):
+def getMatchedRoutes(lineStrings, DG, increment=100., scope=30., seed=0):
     """List the segments/edges that best match each linestring."""
     router = GraphRouter(DG)
+    rng = seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed)
     paths = {}
     for i, ls in lineStrings.items():
         logger.info('Matching shape {}'.format(i))
-        adjacency_list, s, t = _findCandidatePoints(router, ls,
-                                                    increment=increment,
-                                                    scope=scope)
+        samples = _sample_polyline(ls, increment=increment, scope=scope, rng=rng)
+        adjacency_list, s, t = _build_trellis(router, samples, scope=scope)
         path = _viterbi_search(adjacency_list, s, t, router, increment)
         paths[i] = path
     return paths
@@ -253,14 +253,9 @@ def _getDirection(line, distance, length=None):
     return (p2.x - p1.x, p2.y - p1.y)
 
 
-def _findCandidatePoints(router, lineString, increment=100., scope=30.):
-    adjacency_list = {}
+def _sample_polyline(lineString, increment, scope, rng):
+    """Sample (point, direction) observations along a polyline, avoiding corners."""
     totalLength = lineString.length
-    s = Candidate(start=True)
-    t = Candidate(end=True)
-    lastRound = [s]
-    adjacency_list[t] = []
-
     simpleLine = lineString.simplify(scope / 2.)
     corner_coords = simpleLine.coords[1:-1]
     if corner_coords:
@@ -277,7 +272,7 @@ def _findCandidatePoints(router, lineString, increment=100., scope=30.):
     searchRange = [increment, min(increment * 2.0, totalLength - increment)]
     failureCount = 0
     while searchRange[1] > searchRange[0]:
-        d = np.random.uniform(*searchRange)
+        d = float(rng.uniform(*searchRange))
         p = lineString.interpolate(d)
         collision = False
         if corner_x is not None:
@@ -296,9 +291,19 @@ def _findCandidatePoints(router, lineString, increment=100., scope=30.):
                            min(d + 2. * increment, totalLength - increment)]
     points.append((Point(lineString.coords[-1]),
                    _getDirection(lineString, totalLength, length=totalLength)))
+    return points
 
-    last_idx = len(points) - 1
-    for pt_idx, (p, pdir) in enumerate(points):
+
+def _build_trellis(router, samples, scope):
+    """Build a layered Candidate Trellis from sampled (point, direction) pairs."""
+    adjacency_list = {}
+    s = Candidate(start=True)
+    t = Candidate(end=True)
+    lastRound = [s]
+    adjacency_list[t] = []
+
+    last_idx = len(samples) - 1
+    for pt_idx, (p, pdir) in enumerate(samples):
         is_endpoint = pt_idx == 0 or pt_idx == last_idx
         nextRound = []
         for segment, geom, length, dist in router.edges_within(
@@ -358,10 +363,25 @@ def _viterbi_search(adjacency_list, s, t, router, increment):
                 predecessor[v] = u
                 heappush(heap, (new_cost, next(counter), v))
 
-    return _construct_path(predecessor, s, t, router, increment)
+    return _reconstruct_path(predecessor, s, t, router, increment)
 
 
-def _construct_path(predecessor, s, t, router, increment):
+def _prune_short_bounces(sequence, router, max_bounce_length):
+    """Remove adjacent short out-and-back edge pairs."""
+    duplicates = set()
+    last_index = -10
+    for i, (s1, s2) in enumerate(zip(sequence[:-1], sequence[1:])):
+        if i == last_index:
+            continue
+        if s1[0] == s2[1] and s1[1] == s2[0] and s1[2] == s2[2]:
+            if router.edge_length(s1) < max_bounce_length:
+                duplicates.add(i)
+                duplicates.add(i + 1)
+                last_index = i + 1
+    return [seg for i, seg in enumerate(sequence) if i not in duplicates]
+
+
+def _reconstruct_path(predecessor, s, t, router, increment):
     cur = predecessor[t]
     sequence = [cur.segment]
     prev = predecessor[cur]
@@ -376,16 +396,4 @@ def _construct_path(predecessor, s, t, router, increment):
         cur = prev
         prev = predecessor[cur]
     sequence = [seg for seg in sequence if not router.is_terminal(seg)]
-
-    duplicates = set()
-    lastIndex = -10
-    for i, (s1, s2) in enumerate(zip(sequence[:-1], sequence[1:])):
-        if i == lastIndex:
-            continue
-        if s1[0] == s2[1] and s1[1] == s2[0] and s1[2] == s2[2]:
-            if router.edge_length(s1) < increment * 4.:
-                duplicates.add(i)
-                duplicates.add(i + 1)
-                lastIndex = i + 1
-
-    return [p for i, p in enumerate(sequence) if i not in duplicates]
+    return _prune_short_bounces(sequence, router, increment * 4.)

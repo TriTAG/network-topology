@@ -7,7 +7,9 @@ from network_topology import getMatchedRoutes, getNetworkTopology
 from network_topology.match import (
     Candidate,
     GraphRouter,
-    _findCandidatePoints,
+    _build_trellis,
+    _prune_short_bounces,
+    _sample_polyline,
     _viterbi_search,
 )
 
@@ -28,7 +30,6 @@ def _line_graph(coords, bidirectional=False):
 class MatchTestCase(unittest.TestCase):
 
     def test_get_matched_routes_topology(self):
-        np.random.seed(0)
         lines = [
             LineString([[0, 0], [0, 300]]),
             LineString([[0, 150], [250, 150]]),
@@ -45,8 +46,24 @@ class MatchTestCase(unittest.TestCase):
         for (_, v1, _), (u2, _, _) in zip(path[:-1], path[1:]):
             self.assertEqual(v1, u2)
 
+    def test_get_matched_routes_deterministic_without_global_rng(self):
+        dg = _line_graph([(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0)])
+        routes = {'line': LineString([[0.0, 0.0], [300.0, 0.0]])}
+
+        np.random.seed(12345)
+        before_val = np.random.random()
+        np.random.seed(12345)
+
+        first = getMatchedRoutes(routes, dg, increment=60.0, scope=30.0)
+        after_val = np.random.random()
+        # Global NumPy RNG state was not touched by getMatchedRoutes
+        self.assertEqual(before_val, after_val)
+
+        np.random.seed(99999)
+        second = getMatchedRoutes(routes, dg, increment=60.0, scope=30.0)
+        self.assertEqual(first, second)
+
     def test_get_matched_routes_multi_hop_astar(self):
-        np.random.seed(0)
         dg = _line_graph([(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0)])
 
         matched = getMatchedRoutes(
@@ -64,7 +81,6 @@ class MatchTestCase(unittest.TestCase):
         sym_router = GraphRouter(bidir)
         self.assertTrue(sym_router.is_symmetric)
         self.assertEqual(sym_router.route(0, 2), (20.0, [(0, 1, 0), (1, 2, 0)]))
-        # Reverse query served accurately from symmetric cache
         self.assertEqual(sym_router.route(2, 0), (20.0, [(2, 1, 0), (1, 0, 0)]))
         self.assertEqual(sym_router.distance_and_hops(2, 0), (20.0, 2))
 
@@ -72,7 +88,6 @@ class MatchTestCase(unittest.TestCase):
         dir_router = GraphRouter(one_way)
         self.assertFalse(dir_router.is_symmetric)
         self.assertEqual(dir_router.route(0, 2), (20.0, [(0, 1, 0), (1, 2, 0)]))
-        # Reverse direction is unreachable on a one-way graph
         self.assertEqual(dir_router.route(2, 0), (float('inf'), []))
         self.assertEqual(dir_router.distance_and_hops(2, 0), (float('inf'), 0))
 
@@ -104,17 +119,13 @@ class MatchTestCase(unittest.TestCase):
         self.assertEqual(router.distance_and_hops(10, 20), (float('inf'), 0))
         self.assertEqual(len(router._cache), 2)
 
-        # Adding a third distinct pair evicts the oldest to respect maxsize
         self.assertEqual(router.distance_and_hops(0, 2), (200.0, 2))
         self.assertEqual(len(router._cache), 2)
 
-        # getMatchedRoutes must not attach path_cache onto DG.graph
-        np.random.seed(0)
         getMatchedRoutes({'r': LineString([(0.0, 0.0), (200.0, 0.0)])}, dg, increment=150.0, scope=30.0)
         self.assertNotIn('path_cache', dg.graph)
 
     def test_terminal_edges_allowed_only_at_endpoints(self):
-        np.random.seed(0)
         dg = nx.MultiDiGraph()
         coords = [(0.0, 0.0), (50.0, 0.0), (250.0, 0.0), (300.0, 0.0)]
         for idx, (x, y) in enumerate(coords):
@@ -135,18 +146,31 @@ class MatchTestCase(unittest.TestCase):
 
         router = GraphRouter(dg)
         ls = LineString([(0.0, 0.0), (300.0, 0.0)])
-        adj, s, t = _findCandidatePoints(router, ls, increment=70.0, scope=30.0)
+        samples = _sample_polyline(ls, increment=70.0, scope=30.0, rng=np.random.default_rng(0))
+        adj, s, t = _build_trellis(router, samples, scope=30.0)
 
         start_segments = {c.segment for c in adj[s]}
         self.assertIn((0, 1, 0), start_segments)
 
-        end_segments = {
-            c.segment for c, nxt in adj.items() if t in nxt
-        }
+        end_segments = {c.segment for c, nxt in adj.items() if t in nxt}
         self.assertIn((2, 3, 0), end_segments)
 
         all_segments = {c.segment for c in adj if c.segment is not None}
         self.assertNotIn((4, 5, 0), all_segments)
+
+    def test_prune_short_bounces(self):
+        dg = _line_graph([(0.0, 0.0), (100.0, 0.0), (150.0, 0.0), (250.0, 0.0)], bidirectional=True)
+        router = GraphRouter(dg)
+        seq = [(0, 1, 0), (1, 2, 0), (2, 1, 0), (1, 2, 0), (2, 3, 0)]
+        self.assertEqual(
+            _prune_short_bounces(seq, router, max_bounce_length=100.0),
+            [(0, 1, 0), (1, 2, 0), (2, 3, 0)],
+        )
+        # Longer bounce above threshold is preserved
+        self.assertEqual(
+            _prune_short_bounces(seq, router, max_bounce_length=40.0),
+            seq,
+        )
 
     def test_viterbi_does_not_reexpand_settled_candidates(self):
         dg = nx.MultiDiGraph()
