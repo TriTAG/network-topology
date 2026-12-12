@@ -63,31 +63,40 @@ def _findCandidatePoints(DG, shapeIdx, lineString, increment=100., scope=30.):
     adjacency_list[t] = []
 
     simpleLine = lineString.simplify(scope/2.)
-    cornerPts = [Point(c) for c in simpleLine.coords[1:-1]]
+    corner_coords = simpleLine.coords[1:-1]
+    if corner_coords:
+        corner_xy = np.asarray(corner_coords, dtype=float)
+        corner_x = corner_xy[:, 0]
+        corner_y = corner_xy[:, 1]
+    else:
+        corner_x = None
+        corner_y = None
+    scope_sq = scope * scope
 
-    points = [(Point(lineString.coords[0]), _getDirection(lineString, 0))]
+    points = [(Point(lineString.coords[0]),
+               _getDirection(lineString, 0, length=totalLength))]
     searchRange = [increment, min(increment*2.0, totalLength - increment)]
     failureCount = 0
     while searchRange[1] > searchRange[0]:
         d = np.random.uniform(*searchRange)
         p = lineString.interpolate(d)
         collision = False
-        for corner in cornerPts:
-            if abs(p.x - corner.x) < scope and abs(p.y - corner.y) < scope:
-                if p.distance(corner) < scope:
-                    failureCount += 1
-                    collision = True
-                    break
+        if corner_x is not None:
+            dx = corner_x - p.x
+            dy = corner_y - p.y
+            if np.any((dx * dx + dy * dy) < scope_sq):
+                failureCount += 1
+                collision = True
         if failureCount >= 20:
             searchRange = [searchRange[1],
                            min(searchRange[1]+scope, totalLength-increment)]
             failureCount = 0
         if not collision:
-            points.append((p, _getDirection(lineString, d)))
+            points.append((p, _getDirection(lineString, d, length=totalLength)))
             searchRange = [d + increment,
                            min(d + 2. * increment, totalLength-increment)]
     points.append((Point(lineString.coords[-1]),
-                   _getDirection(lineString, totalLength)))
+                   _getDirection(lineString, totalLength, length=totalLength)))
 
     tree, edges = shapeIdx
     last_idx = len(points) - 1
@@ -109,11 +118,12 @@ def _findCandidatePoints(DG, shapeIdx, lineString, increment=100., scope=30.):
                     distance=dist,
                 )
                 sdir = _getDirection(geom, candidate.offset, length=length)
-                if np.dot(pdir, sdir) >= 0:
+                if pdir[0] * sdir[0] + pdir[1] * sdir[1] >= 0:
                     nextRound.append(candidate)
         if nextRound:
+            next_tuple = tuple(nextRound)
             for prev in lastRound:
-                adjacency_list[prev] = list(nextRound)
+                adjacency_list[prev] = next_tuple
             lastRound = nextRound
             #pprint(nextRound)
     for prev in lastRound:
@@ -201,11 +211,9 @@ def _construct_path(predecessor, s, t, DG, increment, cache=None):
 
 
 def _distanceBetweenNodes(G, a, b):
-    x1 = G.nodes[a]['x']
-    y1 = G.nodes[a]['y']
-    x2 = G.nodes[b]['x']
-    y2 = G.nodes[b]['y']
-    return math.sqrt((x1-x2)**2. + (y1-y2)**2.)
+    na = G.nodes[a]
+    nb = G.nodes[b]
+    return math.hypot(na['x'] - nb['x'], na['y'] - nb['y'])
 
 
 def _astar_path(G, source, target, weight='length'):
