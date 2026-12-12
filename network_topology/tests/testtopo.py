@@ -1,8 +1,10 @@
 import json
+import logging
 import os
 import tempfile
 import unittest
 from network_topology import getNetworkTopology
+from network_topology.topo import PolygonMesh
 from shapely.geometry import LineString, Point
 
 class FullTestCase(unittest.TestCase):
@@ -90,6 +92,42 @@ class FullTestCase(unittest.TestCase):
         ]
         G = getNetworkTopology(lines, thickness=8.0, turnThreshold=90, mergeGap=24.0)
         self.assertEqual(len(G.edges()), 4)
+
+    def test_polygon_mesh_merge_and_clean_skeleton_ids(self):
+        # Three triangles forming a T-junction (central triangle + 3 arms) plus a small ear
+        vertices = [
+            [0.0, 0.0],   # 0
+            [10.0, 0.0],  # 1
+            [5.0, 10.0],  # 2
+            [5.0, -2.0],  # 3 (small ear off edge 0-1)
+            [15.0, 10.0], # 4 (arm off edge 1-2)
+            [-5.0, 10.0], # 5 (arm off edge 2-0)
+        ]
+        polygons = [
+            [0, 1, 2],  # central (degree 3)
+            [0, 3, 1],  # small ear (area 10)
+            [1, 4, 2],  # arm (area 50)
+            [2, 5, 0],  # arm (area 50)
+        ]
+        mesh = PolygonMesh(vertices, polygons)
+        self.assertEqual(len(mesh.polygon_rings()), 4)
+
+        mesh.prune_ears(thickness=4.0)  # max_ear_area = 19.2 -> prunes ear (area 10)
+        self.assertEqual(len(mesh.polygon_rings()), 3)
+
+        skeleton = mesh.build_skeleton(terminals=[Point(15.0, 10.0)])
+        self.assertNotIn('index', skeleton.graph)
+        for node in skeleton.nodes():
+            self.assertIsInstance(node, int)
+            self.assertGreaterEqual(node, 0)
+
+    def test_logger_does_not_attach_stream_handler(self):
+        logger = logging.getLogger('network-topology')
+        stream_handlers = [
+            h for h in logger.handlers
+            if type(h) is logging.StreamHandler
+        ]
+        self.assertEqual(stream_handlers, [])
 
     def setUp(self):
         self.P = [LineString([[0, 0], [0, 100]]),
