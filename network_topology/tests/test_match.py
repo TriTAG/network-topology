@@ -6,12 +6,23 @@ from shapely.geometry import LineString, Point
 from network_topology import getMatchedRoutes, getNetworkTopology
 from network_topology.match import (
     Candidate,
-    PriorityQueue,
-    SequenceCache,
-    _astar_path,
-    _buildIndex,
+    GraphRouter,
     _findCandidatePoints,
+    _viterbi_search,
 )
+
+
+def _line_graph(coords, bidirectional=False):
+    dg = nx.MultiDiGraph()
+    for idx, (x, y) in enumerate(coords):
+        dg.add_node(idx, x=x, y=y)
+    for u, v in zip(range(len(coords) - 1), range(1, len(coords))):
+        geom = LineString([coords[u], coords[v]])
+        dg.add_edge(u, v, geom=geom, length=geom.length, terminal=False)
+        if bidirectional:
+            rev = LineString([coords[v], coords[u]])
+            dg.add_edge(v, u, geom=rev, length=rev.length, terminal=False)
+    return dg
 
 
 class MatchTestCase(unittest.TestCase):
@@ -36,13 +47,7 @@ class MatchTestCase(unittest.TestCase):
 
     def test_get_matched_routes_multi_hop_astar(self):
         np.random.seed(0)
-        dg = nx.MultiDiGraph()
-        coords = [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0)]
-        for idx, (x, y) in enumerate(coords):
-            dg.add_node(idx, x=x, y=y)
-        for u, v in zip(range(3), range(1, 4)):
-            geom = LineString([coords[u], coords[v]])
-            dg.add_edge(u, v, geom=geom, length=geom.length, terminal=False)
+        dg = _line_graph([(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0)])
 
         matched = getMatchedRoutes(
             {'line': LineString([[0.0, 0.0], [300.0, 0.0]])},
@@ -52,61 +57,61 @@ class MatchTestCase(unittest.TestCase):
         )
         self.assertEqual(matched['line'], [(0, 1, 0), (1, 2, 0), (2, 3, 0)])
 
-    def test_astar_path(self):
-        dg = nx.MultiDiGraph()
-        dg.add_node(0, x=0.0, y=0.0)
-        dg.add_node(1, x=10.0, y=0.0)
-        dg.add_node(2, x=20.0, y=0.0)
-        dg.add_edge(0, 1, length=10.0)
-        dg.add_edge(1, 2, length=10.0)
-        self.assertEqual(_astar_path(dg, 0, 2, weight='length'), [(0, 1, 0), (1, 2, 0)])
+    def test_graph_router_symmetric_vs_directed_routing(self):
+        coords = [(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)]
 
-    def test_sequence_cache_update_and_reverse(self):
-        cache = SequenceCache({(0, 1): (5.0, [(0, 1, 0)])})
-        self.assertIn((0, 1), cache)
-        self.assertIn((1, 0), cache)
-        self.assertEqual(cache[(1, 0)], (5.0, [(1, 0, 0)]))
+        bidir = _line_graph(coords, bidirectional=True)
+        sym_router = GraphRouter(bidir)
+        self.assertTrue(sym_router.is_symmetric)
+        self.assertEqual(sym_router.route(0, 2), (20.0, [(0, 1, 0), (1, 2, 0)]))
+        # Reverse query served accurately from symmetric cache
+        self.assertEqual(sym_router.route(2, 0), (20.0, [(2, 1, 0), (1, 0, 0)]))
+        self.assertEqual(sym_router.distance_and_hops(2, 0), (20.0, 2))
 
-        cache.add([5.0, 7.0], [(1, 2, 0), (2, 3, 0)])
-        self.assertEqual(cache[(1, 3)], (12.0, [(1, 2, 0), (2, 3, 0)]))
-        self.assertEqual(cache[(3, 1)], (12.0, [(3, 2, 0), (2, 1, 0)]))
+        one_way = _line_graph(coords, bidirectional=False)
+        dir_router = GraphRouter(one_way)
+        self.assertFalse(dir_router.is_symmetric)
+        self.assertEqual(dir_router.route(0, 2), (20.0, [(0, 1, 0), (1, 2, 0)]))
+        # Reverse direction is unreachable on a one-way graph
+        self.assertEqual(dir_router.route(2, 0), (float('inf'), []))
+        self.assertEqual(dir_router.distance_and_hops(2, 0), (float('inf'), 0))
 
-    def test_priority_queue(self):
-        pq = PriorityQueue()
-        self.assertTrue(pq.empty())
-        pq.add_or_update('a', 5)
-        pq.add_or_update('b', 10)
-        pq.add_or_update('b', 1)
-        self.assertEqual(pq.pop(), 'b')
-        self.assertEqual(pq.pop(), 'a')
-        self.assertTrue(pq.empty())
-
-    def test_route_distance_to_uncached_multi_hop_and_unreachable(self):
-        dg = nx.MultiDiGraph()
-        coords = [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0), (400.0, 0.0)]
-        for idx, (x, y) in enumerate(coords):
-            dg.add_node(idx, x=x, y=y)
-        for u, v in [(0, 1), (1, 2), (2, 3)]:
-            geom = LineString([coords[u], coords[v]])
-            dg.add_edge(u, v, geom=geom, length=geom.length, terminal=False)
-        # Disconnected edge (3, 4) vs (0, 1) -> (2, 3)
-        geom34 = LineString([coords[3], coords[4]])
-        dg.add_edge(3, 4, geom=geom34, length=geom34.length, terminal=False)
+    def test_graph_router_candidate_route_distance_and_unreachable(self):
+        dg = _line_graph([(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0), (400.0, 0.0)])
         dg.add_node(5, x=0.0, y=500.0)
         dg.add_node(6, x=100.0, y=500.0)
         geom56 = LineString([(0.0, 500.0), (100.0, 500.0)])
         dg.add_edge(5, 6, geom=geom56, length=geom56.length, terminal=False)
 
-        cache = SequenceCache()
-        c0 = Candidate(dg, segment=(0, 1, 0), measurement=Point(50.0, 0.0))
-        c2 = Candidate(dg, segment=(2, 3, 0), measurement=Point(250.0, 0.0))
-        dist, hops = c0._route_distance_to(c2, cache)
+        router = GraphRouter(dg)
+        c0 = Candidate(segment=(0, 1, 0), measurement=Point(50.0, 0.0), offset=50.0, remaining=50.0)
+        c2 = Candidate(segment=(2, 3, 0), measurement=Point(250.0, 0.0), offset=50.0, remaining=50.0)
+        dist, hops = router.candidate_route_distance(c0, c2)
         self.assertAlmostEqual(dist, 200.0)
         self.assertEqual(hops, 2)
 
-        c_iso = Candidate(dg, segment=(5, 6, 0), measurement=Point(50.0, 500.0))
-        dist_inf, _ = c0._route_distance_to(c_iso, cache)
+        c_iso = Candidate(segment=(5, 6, 0), measurement=Point(50.0, 500.0), offset=50.0, remaining=50.0)
+        dist_inf, _ = router.candidate_route_distance(c0, c_iso)
         self.assertEqual(dist_inf, float('inf'))
+
+    def test_graph_router_cache_bounds_and_no_graph_mutation(self):
+        dg = _line_graph([(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0)])
+        dg.add_node(10, x=0.0, y=500.0)
+        dg.add_node(20, x=100.0, y=500.0)
+
+        router = GraphRouter(dg, cache_maxsize=2)
+        self.assertEqual(router.distance_and_hops(0, 3), (300.0, 3))
+        self.assertEqual(router.distance_and_hops(10, 20), (float('inf'), 0))
+        self.assertEqual(len(router._cache), 2)
+
+        # Adding a third distinct pair evicts the oldest to respect maxsize
+        self.assertEqual(router.distance_and_hops(0, 2), (200.0, 2))
+        self.assertEqual(len(router._cache), 2)
+
+        # getMatchedRoutes must not attach path_cache onto DG.graph
+        np.random.seed(0)
+        getMatchedRoutes({'r': LineString([(0.0, 0.0), (200.0, 0.0)])}, dg, increment=150.0, scope=30.0)
+        self.assertNotIn('path_cache', dg.graph)
 
     def test_terminal_edges_allowed_only_at_endpoints(self):
         np.random.seed(0)
@@ -114,8 +119,6 @@ class MatchTestCase(unittest.TestCase):
         coords = [(0.0, 0.0), (50.0, 0.0), (250.0, 0.0), (300.0, 0.0)]
         for idx, (x, y) in enumerate(coords):
             dg.add_node(idx, x=x, y=y)
-        # Terminal spur at start (0->1), road in middle (1->2), terminal spur at end (2->3),
-        # plus an interior terminal spur at midpoint (4->5)
         dg.add_node(4, x=140.0, y=0.0)
         dg.add_node(5, x=160.0, y=0.0)
         for u, v, is_term in [
@@ -130,9 +133,9 @@ class MatchTestCase(unittest.TestCase):
             ])
             dg.add_edge(u, v, geom=geom, length=geom.length, terminal=is_term)
 
-        idx = _buildIndex(dg)
+        router = GraphRouter(dg)
         ls = LineString([(0.0, 0.0), (300.0, 0.0)])
-        adj, s, t = _findCandidatePoints(dg, idx, ls, increment=70.0, scope=30.0)
+        adj, s, t = _findCandidatePoints(router, ls, increment=70.0, scope=30.0)
 
         start_segments = {c.segment for c in adj[s]}
         self.assertIn((0, 1, 0), start_segments)
@@ -146,8 +149,6 @@ class MatchTestCase(unittest.TestCase):
         self.assertNotIn((4, 5, 0), all_segments)
 
     def test_viterbi_does_not_reexpand_settled_candidates(self):
-        # Layered HMM where a high-cost branch at layer 0 connects to an
-        # already-settled low-cost node at layer 1; settling must happen once.
         dg = nx.MultiDiGraph()
         for idx, (x, y) in enumerate([(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (0.0, 50.0), (100.0, 50.0)]):
             dg.add_node(idx, x=x, y=y)
@@ -158,19 +159,22 @@ class MatchTestCase(unittest.TestCase):
             ])
             dg.add_edge(u, v, geom=geom, length=geom.length, terminal=False)
 
-        s = Candidate(dg, start=True)
-        t = Candidate(dg, end=True)
-        c0_good = Candidate(dg, segment=(0, 1, 0), measurement=Point(10.0, 0.0))
-        c0_bad = Candidate(dg, segment=(3, 4, 0), measurement=Point(10.0, 10.0))
-        c1 = Candidate(dg, segment=(0, 1, 0), measurement=Point(90.0, 0.0))
-        c2 = Candidate(dg, segment=(1, 2, 0), measurement=Point(190.0, 0.0))
+        class CountingRouter(GraphRouter):
+            def __init__(self, graph):
+                super().__init__(graph)
+                self.calls = []
 
-        calls = []
-        orig_tc = Candidate.transition_cost
+            def transition_cost(self, prev_cand, next_cand):
+                self.calls.append((prev_cand.segment, next_cand.segment))
+                return super().transition_cost(prev_cand, next_cand)
 
-        def counting_tc(self_c, nxt, cache):
-            calls.append((self_c.segment, nxt.segment))
-            return orig_tc(self_c, nxt, cache)
+        router = CountingRouter(dg)
+        s = Candidate(start=True)
+        t = Candidate(end=True)
+        c0_good = Candidate(segment=(0, 1, 0), measurement=Point(10.0, 0.0), offset=10.0, distance=0.0, remaining=90.0)
+        c0_bad = Candidate(segment=(3, 4, 0), measurement=Point(10.0, 10.0), offset=10.0, distance=40.0, remaining=90.0)
+        c1 = Candidate(segment=(0, 1, 0), measurement=Point(90.0, 0.0), offset=90.0, distance=0.0, remaining=10.0)
+        c2 = Candidate(segment=(1, 2, 0), measurement=Point(190.0, 0.0), offset=90.0, distance=0.0, remaining=10.0)
 
         adj = {
             s: [c0_good, c0_bad],
@@ -180,44 +184,9 @@ class MatchTestCase(unittest.TestCase):
             c2: [t],
             t: [],
         }
-        from network_topology import match as match_mod
-        orig = Candidate.transition_cost
-        Candidate.transition_cost = counting_tc
-        try:
-            path = match_mod._viterbi_search(adj, s, t, dg, 50.0)
-        finally:
-            Candidate.transition_cost = orig
+        path = _viterbi_search(adj, s, t, router, 50.0)
         self.assertEqual(path, [(0, 1, 0), (1, 2, 0)])
-        # c1 -> c2 should only be evaluated once (never re-expanded via c0_bad)
-        self.assertEqual(calls.count(((0, 1, 0), (1, 2, 0))), 1)
-
-    def test_sequence_cache_bounds_unreachable_and_no_graph_mutation(self):
-        cache = SequenceCache(maxsize=2)
-        cache.add([1.0, 2.0, 3.0], [(0, 1, 0), (1, 2, 0), (2, 3, 0)])
-        # Only stores the queried (0, 3) entry, not O(L^2) subpaths
-        self.assertEqual(len(cache), 1)
-        self.assertEqual(cache.distance_and_hops((0, 3)), (6.0, 3))
-        self.assertEqual(cache.distance_and_hops((3, 0)), (6.0, 3))
-
-        cache.add_unreachable(10, 20)
-        self.assertEqual(cache.distance_and_hops((10, 20)), (float('inf'), 0))
-        self.assertEqual(len(cache), 2)
-
-        # Adding a third entry evicts the oldest to respect maxsize
-        cache.add([5.0], [(4, 5, 0)])
-        self.assertEqual(len(cache), 2)
-        self.assertNotIn((0, 3), cache)
-
-        # getMatchedRoutes must not attach path_cache onto DG.graph
-        np.random.seed(0)
-        dg = nx.MultiDiGraph()
-        for idx, x in enumerate([0.0, 100.0, 200.0]):
-            dg.add_node(idx, x=x, y=0.0)
-        for u, v in [(0, 1), (1, 2)]:
-            geom = LineString([(u * 100.0, 0.0), (v * 100.0, 0.0)])
-            dg.add_edge(u, v, geom=geom, length=geom.length, terminal=False)
-        getMatchedRoutes({'r': LineString([(0.0, 0.0), (200.0, 0.0)])}, dg, increment=150.0, scope=30.0)
-        self.assertNotIn('path_cache', dg.graph)
+        self.assertEqual(router.calls.count(((0, 1, 0), (1, 2, 0))), 1)
 
 
 if __name__ == '__main__':
