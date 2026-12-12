@@ -4,7 +4,7 @@ import os
 import tempfile
 import unittest
 from network_topology import getNetworkTopology
-from network_topology.topo import PolygonMesh
+from network_topology.topo import GeoJSONDebugSink, MemoryDebugSink, PolygonMesh
 from shapely.geometry import LineString, Point
 
 class FullTestCase(unittest.TestCase):
@@ -43,6 +43,30 @@ class FullTestCase(unittest.TestCase):
                 with open(path) as fp:
                     data = json.load(fp)
                 self.assertIn('type', data)
+            # Planar coordinates are preserved verbatim (not mangled by UTM heuristics)
+            with open(os.path.join(tmpdir, 'bigshape.geojson')) as fp:
+                big = json.load(fp)
+            xs = [pt[0] for pt in big['coordinates'][0]]
+            self.assertGreater(max(xs), 90.0)
+            self.assertLess(min(xs), 10.0)
+
+    def test_debug_sink_memory_and_projected_geojson(self):
+        sink = MemoryDebugSink()
+        getNetworkTopology(self.X, turnThreshold=90, debugSink=sink)
+        self.assertEqual(set(sink.stages.keys()), {'bigshape', 'triangles', 'polygons'})
+        self.assertGreater(len(sink.stages['triangles']), 0)
+        self.assertGreater(len(sink.stages['polygons']), 0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            projector = lambda x, y: (x + 1000.0, y + 2000.0)
+            geo_sink = GeoJSONDebugSink(tmpdir, projector=projector)
+            getNetworkTopology(self.X, turnThreshold=90, debugSink=geo_sink)
+            with open(os.path.join(tmpdir, 'bigshape.geojson')) as fp:
+                big = json.load(fp)
+            xs = [pt[0] for pt in big['coordinates'][0]]
+            ys = [pt[1] for pt in big['coordinates'][0]]
+            self.assertGreater(min(xs), 950.0)
+            self.assertGreater(min(ys), 1950.0)
 
     def test_split_at_terminals(self):
         terminals = [Point(0, 0), Point(100, 100)]

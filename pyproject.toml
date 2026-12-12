@@ -25,7 +25,6 @@ dependencies = [
     "triangle",
     "networkx>=2.4",
     "numpy",
-    "pyproj>=2.6",
 ]
 
 [project.urls]

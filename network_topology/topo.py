@@ -7,7 +7,6 @@ import os
 
 import networkx as nx
 import numpy as np
-import pyproj
 import shapely
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon, mapping
 from shapely.ops import unary_union
@@ -20,27 +19,37 @@ logger.addHandler(logging.NullHandler())
 
 def getNetworkTopology(lineStrings, thickness=14.0, splitAtTeriminals=None,
                        turnThreshold=20.0, minInnerPerimeter=200,
-                       debugFolder=None, mergeGap=0.0):
+                       debugFolder=None, mergeGap=0.0, debugSink=None):
     """Generate a bidirectional graph of the topology created by the lines.
 
     ``mergeGap`` (metres, 0 disables) joins corridors that run side by side
     with a narrow gap between them -- e.g. a rail line beside a road -- so they
     become a single edge instead of two parallel ones.  See
     ``_fillNarrowGaps``.
+
+    ``debugSink`` is an optional callable ``(stage, geometry)`` notified with
+    planar Shapely geometries at ``'bigshape'``, ``'triangles'``, and
+    ``'polygons'``.  ``debugFolder`` is a convenience shortcut that installs a
+    :class:`GeoJSONDebugSink` writing planar GeoJSON files to that directory.
     """
+    if debugSink is None and debugFolder is not None:
+        debugSink = GeoJSONDebugSink(debugFolder)
+
     lineStrings = list(lineStrings)
     big_shape = _makeBufferedShape(lineStrings, thickness, minInnerPerimeter,
                                    mergeGap=mergeGap)
-    if debugFolder:
-        _dumpBigShape(big_shape, debugFolder)
+    if debugSink is not None:
+        debugSink('bigshape', big_shape)
 
     triangles = _triangulate(big_shape, lineStrings, thickness)
-    if debugFolder:
-        _dumpTriangles(triangles, debugFolder)
+    if debugSink is not None:
+        tri_polys = [Polygon(triangles['vertices'][tri]) for tri in triangles['triangles']]
+        debugSink('triangles', tri_polys)
 
     mesh = PolygonMesh.from_triangulation(triangles, thickness=thickness)
-    if debugFolder:
-        _dumpPolygons(mesh.polygon_rings(), triangles, debugFolder)
+    if debugSink is not None:
+        mesh_polys = [Polygon(triangles['vertices'][ring]) for ring in mesh.polygon_rings()]
+        debugSink('polygons', mesh_polys)
 
     mesh.prune_ears(thickness=thickness)
     mesh.collapse_central_clusters()
@@ -481,64 +490,50 @@ def _simplifyGraph(G, turnThreshold=20.0, simplifyTolerance=0):
     return DG
 
 
-def _utm_proj(lon_like):
-    zone = (int((lon_like + 180) / 6) % 60) + 1
-    return pyproj.Proj(proj='utm', zone=zone, ellps='WGS84')
+class MemoryDebugSink:
+    """In-memory Debug Sink adapter capturing intermediate planar stages."""
+
+    def __init__(self):
+        self.stages = {}
+
+    def __call__(self, stage, geometry):
+        self.stages[stage] = geometry
 
 
-def _write_polygon_geojson(vertex_groups, triangles, utm_proj, path):
-    features = []
-    for vs in vertex_groups:
-        coord_list = [
-            list(utm_proj(*triangles['vertices'][v], inverse=True))
-            for v in vs
-        ]
-        if not coord_list:
-            continue
-        features.append({
-            "type": "Feature",
-            "properties": {'stroke-opacity': 0.25},
-            "geometry": {
-                "type": "Polygon",
-                "coordinates": [coord_list],
-            },
-        })
-    data = {"type": "FeatureCollection", "features": features}
-    with open(path, 'w') as fp:
-        json.dump(data, fp)
+class GeoJSONDebugSink:
+    """Filesystem Debug Sink adapter writing stage geometries as GeoJSON.
 
+    Writes planar coordinates by default; pass a ``projector`` callable
+    compatible with :func:`shapely.ops.transform` (e.g. a ``pyproj.Transformer.transform``)
+    to reproject into WGS84 or another CRS.
+    """
 
-def _dumpBigShape(big_shape, debugFolder):
-    first_geom = big_shape.geoms[0] if big_shape.geom_type == 'MultiPolygon' else big_shape
-    utm_proj = _utm_proj(first_geom.exterior.coords[0][0])
-    transformer = pyproj.Transformer.from_crs(
-        utm_proj.crs, "EPSG:4326", always_xy=True
-    )
-    projected = shapely.transform(
-        big_shape,
-        lambda coords: np.column_stack(
-            transformer.transform(coords[:, 0], coords[:, 1])
-        ),
-    )
-    with open(os.path.join(debugFolder, 'bigshape.geojson'), 'w') as fp:
-        json.dump(mapping(projected), fp)
+    def __init__(self, folder, projector=None):
+        self.folder = folder
+        self.projector = projector
 
+    def _project(self, geom):
+        if self.projector is None:
+            return geom
+        return shapely.transform(
+            geom,
+            lambda coords: np.column_stack(self.projector(coords[:, 0], coords[:, 1])),
+        )
 
-def _dumpTriangles(triangles, debugFolder):
-    utm_proj = _utm_proj(triangles['vertices'][0][0])
-    _write_polygon_geojson(
-        triangles['triangles'],
-        triangles,
-        utm_proj,
-        os.path.join(debugFolder, 'triangles.geojson'),
-    )
-
-
-def _dumpPolygons(polygons, triangles, debugFolder):
-    utm_proj = _utm_proj(triangles['vertices'][0][0])
-    _write_polygon_geojson(
-        polygons,
-        triangles,
-        utm_proj,
-        os.path.join(debugFolder, 'polygons.geojson'),
-    )
+    def __call__(self, stage, geometry):
+        path = os.path.join(self.folder, '{}.geojson'.format(stage))
+        if isinstance(geometry, list):
+            features = [
+                {
+                    "type": "Feature",
+                    "properties": {'stroke-opacity': 0.25},
+                    "geometry": mapping(self._project(geom)),
+                }
+                for geom in geometry
+                if not geom.is_empty
+            ]
+            data = {"type": "FeatureCollection", "features": features}
+        else:
+            data = mapping(self._project(geometry))
+        with open(path, 'w') as fp:
+            json.dump(data, fp)

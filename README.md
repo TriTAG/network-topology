@@ -80,6 +80,7 @@ network_topology.getNetworkTopology(
     minInnerPerimeter=200,
     debugFolder=None,
     mergeGap=0.0,
+    debugSink=None,
 ) -> networkx.MultiDiGraph
 ```
 
@@ -94,8 +95,9 @@ Collapses an iterable of `shapely.geometry.LineString` objects into a simplified
 | `splitAtTeriminals` | `Iterable[Point] \| None` | `None` | Optional planar points (such as route termini) attached to the nearest skeleton node and preserved as `terminal=True` nodes during simplification. *(Note the parameter spelling.)* |
 | `turnThreshold` | `float` | `20.0` | Minimum deflection angle in **degrees** required to keep a degree-2 vertex during graph simplification. Gentler bends are merged into a single edge. |
 | `minInnerPerimeter` | `float` | `200` | Minimum perimeter of an interior hole in the buffered union to preserve. Smaller holes (traffic islands, tight medians, small loops) are filled in. |
-| `debugFolder` | `str \| None` | `None` | Optional existing directory path where intermediate GeoJSON snapshots (`bigshape.geojson`, `triangles.geojson`, `polygons.geojson`) are written. |
+| `debugFolder` | `str \| None` | `None` | Optional existing directory path where intermediate planar GeoJSON snapshots (`bigshape.geojson`, `triangles.geojson`, `polygons.geojson`) are written via `GeoJSONDebugSink`. |
 | `mergeGap` | `float` | `0.0` | Maximum gap width (in planar units) for morphological closing of long, narrow slivers between side-by-side corridors (e.g., a rail corridor running parallel to a street) while leaving compact gaps such as terminal loops open. `0.0` disables gap filling. |
+| `debugSink` | `Callable[[str, Any], None] \| None` | `None` | Optional debug observer (such as `GeoJSONDebugSink(folder, projector=...)` or `MemoryDebugSink()`) receiving planar Shapely geometries for `'bigshape'`, `'triangles'`, and `'polygons'`. |
 
 #### Return Value
 
@@ -122,6 +124,7 @@ network_topology.getMatchedRoutes(
     DG,
     increment=100.0,
     scope=30.0,
+    seed=0,
 ) -> dict[Any, list[tuple[Any, Any, int]]]
 ```
 
@@ -135,6 +138,7 @@ Map-matches each polyline in `lineStrings` onto the directed graph `DG` produced
 | `DG` | `networkx.MultiDiGraph` | required | Directed topology graph returned by `getNetworkTopology`. |
 | `increment` | `float` | `100.0` | Nominal sampling distance along each input polyline (smaller values sample more densely on tight urban grids; larger values run faster on regional networks). |
 | `scope` | `float` | `30.0` | Search radius around each sampled point when finding candidate edges in `DG`. |
+| `seed` | `int \| np.random.Generator \| None` | `0` | Seed or local NumPy `Generator` for corner-avoiding polyline sampling. Deterministic by default (`0`) without mutating global NumPy RNG state. |
 
 #### Return Value
 
@@ -148,15 +152,14 @@ A dictionary `{id: [(u, v, key), ...]}` mapping each input key to its matched se
 
 1. **Buffering & Union (`_makeBufferedShape`):** Each polyline is buffered by `thickness / 2` and unioned into a single footprint polygon. If `mergeGap > 0`, `_fillNarrowGaps` applies morphological closing and fills only thin sliver gaps (mean width ≤ `mergeGap / 4`). Interior holes with perimeter ≤ `minInnerPerimeter` are filled, and the footprint is simplified.
 2. **Triangulation (`_triangulate`):** Runs constrained Delaunay triangulation (`triangle`) over the polygon boundaries, preserved holes, and polyline endpoints.
-3. **Polygonization & Intersection Tidying (`_polygonize`, `_buildInitialGraph`, `_tidyIntersections`):** Removes interior Steiner vertices by merging adjacent triangles into polygons, absorbs small leaf ears, collapses clusters of high-degree triangles, and tidies T-intersections using circumcenter checks.
-4. **Skeletonization & Terminal Insertion (`_buildSkeletonGraph`, `_insertAtTerminals`):** Builds a medial-axis skeleton graph connecting shared polygon edge midpoints and intersection centroids, then attaches optional terminal points to their nearest skeleton node.
-5. **Simplification (`_simplifyGraph`):** Converts the skeleton into a bidirectional `MultiDiGraph`, merges degree-2 non-terminal chains whose bend angle is below `turnThreshold`, and simplifies each edge's `LineString` geometry.
+3. **Polygon Mesh & Skeletonization (`PolygonMesh`):** Removes interior Steiner vertices by merging adjacent triangles into polygons, absorbs small leaf ears, collapses clusters of high-degree triangles, tidies T-intersections using circumcenter checks, and builds the medial-axis skeleton graph (attaching optional terminal points via `shapely.strtree.STRtree`).
+4. **Simplification (`_simplifyGraph`):** Converts the skeleton into a bidirectional `MultiDiGraph`, merges degree-2 non-terminal chains whose bend angle is below `turnThreshold`, and simplifies each edge's `LineString` geometry.
 
 ### 2. HMM Map-Matching (`network_topology/match.py`)
 
-1. **Spatial Indexing (`_buildIndex`):** Inserts every directed edge bounding box of `DG` into an R-tree.
-2. **Sampling & Candidate Discovery (`_findCandidatePoints`):** Samples points along each polyline roughly every `increment` metres while avoiding sharp corners (within `scope`), then collects candidate edges within `scope` whose tangent aligns with the polyline's heading (`dot >= 0`).
-3. **Viterbi Search (`_viterbi_search`, `_construct_path`):** Finds the minimum-cost sequence of candidates using a Gaussian emission cost (distance from sample to edge) and an empirical transition cost comparing great-circle/Euclidean step distance against A* shortest-path route distance (cached in `DG.graph['path_cache']` via `SequenceCache`). Finally, terminal stubs and short `u -> v -> u` bounces are stripped.
+1. **Spatial Indexing & Routing (`GraphRouter`):** Indexes every directed edge geometry of `DG` in a `shapely.strtree.STRtree`, detects graph symmetry once, and provides bounded cached A* shortest-path queries without mutating `DG`.
+2. **Sampling & Trellis Construction (`_sample_polyline`, `_build_trellis`):** Samples points along each polyline roughly every `increment` metres using a local RNG while avoiding sharp corners (within `scope`), then collects candidate edges within `scope` whose tangent aligns with the polyline's heading (`dot >= 0`).
+3. **Viterbi Search & Cleanup (`_viterbi_search`, `_reconstruct_path`, `_prune_short_bounces`):** Finds the minimum-cost sequence of candidates using a Gaussian emission cost (distance from sample to edge) and an empirical transition cost comparing Euclidean step distance against cached A* route distance. Finally, terminal stubs and short `u -> v -> u` bounces are stripped.
 
 ---
 
