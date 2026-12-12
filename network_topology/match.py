@@ -16,13 +16,15 @@ logger.setLevel(logging.INFO)
 def getMatchedRoutes(lineStrings, DG, increment=100., scope=30.):
     """List the segments/edges that best match each linestring."""
     idx = _buildIndex(DG)
+    path_cache = SequenceCache()
     paths = {}
     for i, ls in lineStrings.items():
         logger.info('Matching shape {}'.format(i))
         adjacency_list, s, t = _findCandidatePoints(DG, idx, ls,
                                                     increment=increment,
                                                     scope=scope)
-        path = _viterbi_search(adjacency_list, s, t, DG, increment)
+        path = _viterbi_search(adjacency_list, s, t, DG, increment,
+                               cache=path_cache)
         paths[i] = path
     return paths
 
@@ -106,14 +108,16 @@ def _findCandidatePoints(DG, shapeIdx, lineString, increment=100., scope=30.):
     return adjacency_list, s, t
 
 
-def _viterbi_search(adjacency_list, s, t, DG, increment):
+def _viterbi_search(adjacency_list, s, t, DG, increment, cache=None):
     # With credit to the "Map Matching in a Programmer's Perspective" guide
     # in Valhalla by Mapzen:
     # https://github.com/valhalla/meili/blob/master/docs/meili/algorithms.md
 
     # Initialize joint probability for each node
-    if 'path_cache' not in DG.graph:
-        DG.graph['path_cache'] = SequenceCache()
+    if cache is None:
+        cache = DG.graph.get('path_cache')
+        if cache is None:
+            cache = SequenceCache()
     cost = {}
     for u in adjacency_list:
         cost[u] = 1e100
@@ -135,25 +139,34 @@ def _viterbi_search(adjacency_list, s, t, DG, increment):
                 continue
             # Relaxation
             new_cost = (cost[u] +
-                        u.transition_cost(v, DG.graph['path_cache']) +
+                        u.transition_cost(v, cache) +
                         v.emission_cost())
             if cost[v] > new_cost:
                 cost[v] = new_cost
                 predecessor[v] = u
                 queue.add_or_update(v, cost[v])
-    return _construct_path(predecessor, s, t, DG, increment)
+    return _construct_path(predecessor, s, t, DG, increment, cache=cache)
 
 
-def _construct_path(predecessor, s, t, DG, increment):
-    cache = DG.graph['path_cache']
+def _construct_path(predecessor, s, t, DG, increment, cache=None):
+    if cache is None:
+        cache = DG.graph.get('path_cache', {})
     cur = predecessor[t]
     sequence = [cur.segment]
     prev = predecessor[cur]
     while prev is not s:
         if not(prev.segment == cur.segment and prev.offset <= cur.offset):
-            if (prev.segment[1], cur.segment[0]) in cache:
-                cVal = cache[prev.segment[1], cur.segment[0]][1]
-                sequence = cVal + sequence
+            key = (prev.segment[1], cur.segment[0])
+            if key[0] != key[1]:
+                if key in cache:
+                    cVal = cache[key][1]
+                else:
+                    try:
+                        cVal = _astar_path(DG, key[0], key[1], weight='length')
+                    except nx.NetworkXException:
+                        cVal = []
+                if cVal:
+                    sequence = cVal + sequence
         if (len(sequence) == 0 or sequence[0] != prev.segment):
             sequence.insert(0, prev.segment)
         cur = prev
@@ -368,26 +381,29 @@ class Candidate:
             return terminalDistance, 1
         sumDistance = 0
         index = (self.segment[1], nextCandidate.segment[0])
+        cached = cache.distance_and_hops(index) if hasattr(cache, 'distance_and_hops') else None
+        if cached is not None:
+            sumDistance, numEdges = cached
+            return sumDistance + terminalDistance, numEdges + 1
         if index in cache:
             sumDistance, edgeSequence = cache[index]
-        else:
-            edgeSequence = []
-            distances = []
-            try:
-                sequence = _astar_path(self.DG, self.segment[1],
-                                            nextCandidate.segment[0],
-                                            weight='length')
-                #for u, v in zip(sequence[:-1], sequence[1:]):
-                #    i = min(self.DG[u][v],
-                #            key=lambda x: self.DG[u][v][x]['length'])
-                for u, v, i in sequence:
-                    edgeSequence.append((u, v, i))
-                    distances.append(self.DG[u][v][i]['length'])
-            except nx.NetworkXException:
-                distances = [float('inf')]
-            sumDistance = sum(distances)
-            #cache[index] = sumDistance, edgeSequence
+            return sumDistance + terminalDistance, len(edgeSequence) + 1
+        edgeSequence = []
+        distances = []
+        try:
+            sequence = _astar_path(self.DG, self.segment[1],
+                                   nextCandidate.segment[0],
+                                   weight='length')
+            for u, v, i in sequence:
+                edgeSequence.append((u, v, i))
+                distances.append(self.DG[u][v][i]['length'])
+        except nx.NetworkXException:
+            distances = [float('inf')]
+        sumDistance = sum(distances)
+        if edgeSequence:
             cache.add(distances, edgeSequence)
+        elif hasattr(cache, 'add_unreachable'):
+            cache.add_unreachable(index[0], index[1])
         return sumDistance + terminalDistance, len(edgeSequence) + 1
 
 
@@ -440,17 +456,32 @@ class PriorityQueue:
 
 
 class SequenceCache(dict):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, maxsize=50000, **kwargs):
+        self.maxsize = maxsize
         self.update(*args, **kwargs)
+
+    def _evict_if_needed(self):
+        if self.maxsize and len(self) >= self.maxsize:
+            del self[next(iter(self))]
 
     def __contains__(self, key):
         s, t = key
         return dict.__contains__(self, (s, t)) or dict.__contains__(self, (t, s))
 
+    def distance_and_hops(self, key):
+        s, t = key
+        entry = dict.get(self, (s, t))
+        if entry is None:
+            entry = dict.get(self, (t, s))
+        if entry is None:
+            return None
+        return entry[0], len(entry[1])
+
     def __getitem__(self, key):
         s, t = key
         if dict.__contains__(self, (s, t)):
-            return dict.__getitem__(self, key)
+            length, sequence = dict.__getitem__(self, (s, t))
+            return length, list(sequence)
         elif dict.__contains__(self, (t, s)):
             length, sequence = dict.__getitem__(self, (t, s))
             sequence = [(v, u, i) for u, v, i in reversed(sequence)]
@@ -461,14 +492,12 @@ class SequenceCache(dict):
     def add(self, lengths, sequence):
         if sequence:
             s, t = sequence[0][0], sequence[-1][1]
-            dict.__setitem__(self, (s, t), (sum(lengths), sequence))
-            if len(sequence) > 1:
-                s, t = sequence[0][0], sequence[-2][1]
-                if (s, t) not in self:
-                    self.add(lengths[:-1], sequence[:-1])
-                s, t = sequence[1][0], sequence[-1][1]
-                if (s, t) not in self:
-                    self.add(lengths[1:], sequence[1:])
+            self._evict_if_needed()
+            dict.__setitem__(self, (s, t), (sum(lengths), tuple(sequence)))
+
+    def add_unreachable(self, s, t):
+        self._evict_if_needed()
+        dict.__setitem__(self, (s, t), (float('inf'), ()))
 
     # def __setitem__(self, key, sequence):
     #     dict.__setitem__(self, key, sequence)

@@ -191,6 +191,34 @@ class MatchTestCase(unittest.TestCase):
         # c1 -> c2 should only be evaluated once (never re-expanded via c0_bad)
         self.assertEqual(calls.count(((0, 1, 0), (1, 2, 0))), 1)
 
+    def test_sequence_cache_bounds_unreachable_and_no_graph_mutation(self):
+        cache = SequenceCache(maxsize=2)
+        cache.add([1.0, 2.0, 3.0], [(0, 1, 0), (1, 2, 0), (2, 3, 0)])
+        # Only stores the queried (0, 3) entry, not O(L^2) subpaths
+        self.assertEqual(len(cache), 1)
+        self.assertEqual(cache.distance_and_hops((0, 3)), (6.0, 3))
+        self.assertEqual(cache.distance_and_hops((3, 0)), (6.0, 3))
+
+        cache.add_unreachable(10, 20)
+        self.assertEqual(cache.distance_and_hops((10, 20)), (float('inf'), 0))
+        self.assertEqual(len(cache), 2)
+
+        # Adding a third entry evicts the oldest to respect maxsize
+        cache.add([5.0], [(4, 5, 0)])
+        self.assertEqual(len(cache), 2)
+        self.assertNotIn((0, 3), cache)
+
+        # getMatchedRoutes must not attach path_cache onto DG.graph
+        np.random.seed(0)
+        dg = nx.MultiDiGraph()
+        for idx, x in enumerate([0.0, 100.0, 200.0]):
+            dg.add_node(idx, x=x, y=0.0)
+        for u, v in [(0, 1), (1, 2)]:
+            geom = LineString([(u * 100.0, 0.0), (v * 100.0, 0.0)])
+            dg.add_edge(u, v, geom=geom, length=geom.length, terminal=False)
+        getMatchedRoutes({'r': LineString([(0.0, 0.0), (200.0, 0.0)])}, dg, increment=150.0, scope=30.0)
+        self.assertNotIn('path_cache', dg.graph)
+
 
 if __name__ == '__main__':
     unittest.main()
