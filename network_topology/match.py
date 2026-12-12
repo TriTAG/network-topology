@@ -123,12 +123,16 @@ def _viterbi_search(adjacency_list, s, t, DG, increment):
     cost[s] = s.emission_cost()
     queue.add_or_update(s, cost[s])
     predecessor[s] = None
+    settled = set()
     while not queue.empty():
         # Extract node u
         u = queue.pop()
         if u == t:
             break
+        settled.add(u)
         for v in adjacency_list[u]:
+            if v in settled:
+                continue
             # Relaxation
             new_cost = (cost[u] +
                         u.transition_cost(v, DG.graph['path_cache']) +
@@ -136,7 +140,7 @@ def _viterbi_search(adjacency_list, s, t, DG, increment):
             if cost[v] > new_cost:
                 cost[v] = new_cost
                 predecessor[v] = u
-            queue.add_or_update(v, cost[v])
+                queue.add_or_update(v, cost[v])
     return _construct_path(predecessor, s, t, DG, increment)
 
 

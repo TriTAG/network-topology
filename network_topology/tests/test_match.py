@@ -145,6 +145,52 @@ class MatchTestCase(unittest.TestCase):
         all_segments = {c.segment for c in adj if c.segment is not None}
         self.assertNotIn((4, 5, 0), all_segments)
 
+    def test_viterbi_does_not_reexpand_settled_candidates(self):
+        # Layered HMM where a high-cost branch at layer 0 connects to an
+        # already-settled low-cost node at layer 1; settling must happen once.
+        dg = nx.MultiDiGraph()
+        for idx, (x, y) in enumerate([(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (0.0, 50.0), (100.0, 50.0)]):
+            dg.add_node(idx, x=x, y=y)
+        for u, v in [(0, 1), (1, 2), (3, 4), (4, 1)]:
+            geom = LineString([
+                (dg.nodes[u]['x'], dg.nodes[u]['y']),
+                (dg.nodes[v]['x'], dg.nodes[v]['y']),
+            ])
+            dg.add_edge(u, v, geom=geom, length=geom.length, terminal=False)
+
+        s = Candidate(dg, start=True)
+        t = Candidate(dg, end=True)
+        c0_good = Candidate(dg, segment=(0, 1, 0), measurement=Point(10.0, 0.0))
+        c0_bad = Candidate(dg, segment=(3, 4, 0), measurement=Point(10.0, 10.0))
+        c1 = Candidate(dg, segment=(0, 1, 0), measurement=Point(90.0, 0.0))
+        c2 = Candidate(dg, segment=(1, 2, 0), measurement=Point(190.0, 0.0))
+
+        calls = []
+        orig_tc = Candidate.transition_cost
+
+        def counting_tc(self_c, nxt, cache):
+            calls.append((self_c.segment, nxt.segment))
+            return orig_tc(self_c, nxt, cache)
+
+        adj = {
+            s: [c0_good, c0_bad],
+            c0_good: [c1],
+            c0_bad: [c1],
+            c1: [c2],
+            c2: [t],
+            t: [],
+        }
+        from network_topology import match as match_mod
+        orig = Candidate.transition_cost
+        Candidate.transition_cost = counting_tc
+        try:
+            path = match_mod._viterbi_search(adj, s, t, dg, 50.0)
+        finally:
+            Candidate.transition_cost = orig
+        self.assertEqual(path, [(0, 1, 0), (1, 2, 0)])
+        # c1 -> c2 should only be evaluated once (never re-expanded via c0_bad)
+        self.assertEqual(calls.count(((0, 1, 0), (1, 2, 0))), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
