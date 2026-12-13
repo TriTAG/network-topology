@@ -1,4 +1,5 @@
 import unittest
+
 import networkx as nx
 import numpy as np
 from shapely.geometry import LineString, Point

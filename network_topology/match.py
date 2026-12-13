@@ -1,10 +1,10 @@
 """Module for map-matching source linestrings back to the topological graph."""
 
+import logging
+import math
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import count
-import logging
-import math
 
 import numpy as np
 from shapely.geometry import Point

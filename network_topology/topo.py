@@ -1,9 +1,9 @@
 """Module for creating a simplified graph from a set of linestrings."""
 
-from itertools import combinations
 import json
 import logging
 import os
+from itertools import combinations
 
 import networkx as nx
 import numpy as np

@@ -32,6 +32,7 @@ Homepage = "https://github.com/TriTAG/network-topology"
 
 [project.optional-dependencies]
 test = ["pytest"]
+lint = ["ruff"]
 
 [tool.setuptools]
 packages = ["network_topology"]
@@ -39,3 +40,6 @@ packages = ["network_topology"]
 [tool.pytest.ini_options]
 testpaths = ["network_topology/tests"]
 python_files = ["test*.py"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

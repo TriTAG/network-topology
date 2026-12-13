@@ -3,9 +3,12 @@ import logging
 import os
 import tempfile
 import unittest
+
+from shapely.geometry import LineString, Point
+
 from network_topology import getNetworkTopology
 from network_topology.topo import GeoJSONDebugSink, MemoryDebugSink, PolygonMesh
-from shapely.geometry import LineString, Point
+
 
 class FullTestCase(unittest.TestCase):
 
@@ -58,7 +61,9 @@ class FullTestCase(unittest.TestCase):
         self.assertGreater(len(sink.stages['polygons']), 0)
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            projector = lambda x, y: (x + 1000.0, y + 2000.0)
+            def projector(x, y):
+                return (x + 1000.0, y + 2000.0)
+
             geo_sink = GeoJSONDebugSink(tmpdir, projector=projector)
             getNetworkTopology(self.X, turnThreshold=90, debugSink=geo_sink)
             with open(os.path.join(tmpdir, 'bigshape.geojson')) as fp:
