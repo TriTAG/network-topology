@@ -1,3 +1,4 @@
+import importlib.metadata
 import unittest
 
 import networkx as nx
@@ -29,6 +30,15 @@ def _line_graph(coords, bidirectional=False):
 
 
 class MatchTestCase(unittest.TestCase):
+
+    def test_package_exposes_metadata_version(self):
+        import network_topology
+
+        self.assertEqual(
+            network_topology.__version__,
+            importlib.metadata.version('network-topology'),
+        )
+        self.assertTrue(network_topology.__version__)
 
     def test_get_matched_routes_topology(self):
         lines = [
