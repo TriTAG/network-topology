@@ -424,6 +424,8 @@ def _prune_short_bounces(sequence, router, max_bounce_length):
 
 def _reconstruct_path_detailed(predecessor, s, t, router, increment):
     cur = predecessor[t]
+    if cur is s:
+        return MatchedRoute(path=[], sample_matches=[])
     sequence = [cur.segment]
     cand_rev_indices = [(cur, 0)]
     prev = predecessor[cur]

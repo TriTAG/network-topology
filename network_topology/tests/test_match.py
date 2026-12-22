@@ -187,6 +187,58 @@ class MatchTestCase(unittest.TestCase):
         self.assertGreaterEqual(len(empty_mr.sample_matches), 2)
         self.assertTrue(all(sm.path_index is None for sm in empty_mr.sample_matches))
 
+    def test_match_routes_detailed_empty_and_unmatched_inputs(self):
+        dg = _line_graph([(0.0, 0.0), (100.0, 0.0)])
+        self.assertEqual(match_routes_detailed({}, dg), {})
+
+        empty_graph = nx.MultiDiGraph()
+        res_empty = match_routes_detailed(
+            {'r': LineString([(0.0, 0.0), (100.0, 0.0)])},
+            empty_graph,
+            increment=50.0,
+            scope=30.0,
+        )
+        self.assertEqual(res_empty['r'], MatchedRoute(path=[], sample_matches=[]))
+
+        res_far = match_routes_detailed(
+            {'far': LineString([(0.0, 500.0), (100.0, 500.0)])},
+            dg,
+            increment=50.0,
+            scope=30.0,
+        )
+        self.assertEqual(res_far['far'], MatchedRoute(path=[], sample_matches=[]))
+        self.assertEqual(
+            getMatchedRoutes(
+                {'far': LineString([(0.0, 500.0), (100.0, 500.0)])},
+                dg,
+                increment=50.0,
+                scope=30.0,
+            ),
+            {'far': []},
+        )
+
+    def test_match_routes_detailed_topology_invariants(self):
+        lines = [
+            LineString([[0, 0], [0, 300]]),
+            LineString([[0, 150], [250, 150]]),
+        ]
+        dg = getNetworkTopology(lines, turnThreshold=30, thickness=10)
+        routes = {
+            'branch': LineString([[0, 0], [0, 150], [250, 150]]),
+        }
+        detailed = match_routes_detailed(routes, dg, increment=50.0, scope=30.0)
+        legacy = getMatchedRoutes(routes, dg, increment=50.0, scope=30.0)
+        mr = detailed['branch']
+        self.assertEqual(mr.path, legacy['branch'])
+        self.assertGreaterEqual(len(mr.sample_matches), 2)
+        dists = [sm.sample_distance for sm in mr.sample_matches]
+        self.assertEqual(dists, sorted(dists))
+        self.assertEqual(dists[0], 0.0)
+        self.assertAlmostEqual(dists[-1], routes['branch'].length)
+        for sm in mr.sample_matches:
+            if sm.path_index is not None:
+                self.assertEqual(mr.path[sm.path_index], sm.segment)
+
     def test_get_matched_routes_topology(self):
         lines = [
             LineString([[0, 0], [0, 300]]),
