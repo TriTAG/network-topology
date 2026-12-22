@@ -401,8 +401,8 @@ def _viterbi_search_detailed(adjacency_list, s, t, router, increment):
     return _reconstruct_path_detailed(predecessor, s, t, router, increment)
 
 
-def _prune_short_bounces(sequence, router, max_bounce_length):
-    """Remove adjacent short out-and-back edge pairs."""
+def _find_short_bounce_indices(sequence, router, max_bounce_length):
+    """Return indices of adjacent short out-and-back edge pairs."""
     duplicates = set()
     last_index = -10
     for i, (s1, s2) in enumerate(zip(sequence[:-1], sequence[1:])):
@@ -413,6 +413,12 @@ def _prune_short_bounces(sequence, router, max_bounce_length):
                 duplicates.add(i)
                 duplicates.add(i + 1)
                 last_index = i + 1
+    return duplicates
+
+
+def _prune_short_bounces(sequence, router, max_bounce_length):
+    """Remove adjacent short out-and-back edge pairs."""
+    duplicates = _find_short_bounce_indices(sequence, router, max_bounce_length)
     return [seg for i, seg in enumerate(sequence) if i not in duplicates]
 
 
@@ -439,18 +445,29 @@ def _reconstruct_path_detailed(predecessor, s, t, router, increment):
         if not router.is_terminal(seg):
             raw_to_after_terminal[raw_idx] = len(after_terminal)
             after_terminal.append(seg)
-    path = _prune_short_bounces(after_terminal, router, increment * 4.)
-    sample_matches = [
-        SampleMatch(
-            sample_distance=cand.sample_distance,
-            point=cand.measurement,
-            segment=cand.segment,
-            offset=cand.offset,
-            distance=cand.distance,
-            path_index=raw_to_after_terminal[raw_len - 1 - rev_idx],
+    duplicates = _find_short_bounce_indices(after_terminal, router, increment * 4.)
+    path = []
+    after_terminal_to_final = [None] * len(after_terminal)
+    for idx, seg in enumerate(after_terminal):
+        if idx not in duplicates:
+            after_terminal_to_final[idx] = len(path)
+            path.append(seg)
+    sample_matches = []
+    for cand, rev_idx in reversed(cand_rev_indices):
+        after_term_idx = raw_to_after_terminal[raw_len - 1 - rev_idx]
+        path_index = (
+            None if after_term_idx is None else after_terminal_to_final[after_term_idx]
         )
-        for cand, rev_idx in reversed(cand_rev_indices)
-    ]
+        sample_matches.append(
+            SampleMatch(
+                sample_distance=cand.sample_distance,
+                point=cand.measurement,
+                segment=cand.segment,
+                offset=cand.offset,
+                distance=cand.distance,
+                path_index=path_index,
+            )
+        )
     return MatchedRoute(path=path, sample_matches=sample_matches)
 
 

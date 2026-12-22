@@ -141,6 +141,52 @@ class MatchTestCase(unittest.TestCase):
         self.assertEqual(len(empty_mr.sample_matches), 2)
         self.assertTrue(all(sm.path_index is None for sm in empty_mr.sample_matches))
 
+    def test_match_routes_detailed_short_bounce_pruning_sets_none_and_shifts_indices(self):
+        dg = _line_graph(
+            [(0.0, 0.0), (100.0, 0.0), (160.0, 0.0), (260.0, 0.0)],
+            bidirectional=True,
+        )
+        route = LineString([
+            (0.0, 0.0),
+            (100.0, 0.0),
+            (160.0, 0.0),
+            (100.0, 0.0),
+            (160.0, 0.0),
+            (260.0, 0.0),
+        ])
+        mr = match_routes_detailed({'b': route}, dg, increment=25.0, scope=15.0)['b']
+        legacy = getMatchedRoutes({'b': route}, dg, increment=25.0, scope=15.0)['b']
+
+        self.assertEqual(mr.path, legacy)
+        self.assertEqual(mr.path, [(0, 1, 0), (1, 2, 0), (2, 3, 0)])
+
+        pruned = [sm for sm in mr.sample_matches if sm.path_index is None]
+        self.assertGreaterEqual(len(pruned), 2)
+        self.assertEqual(
+            {(sm.segment) for sm in pruned},
+            {(1, 2, 0), (2, 1, 0)},
+        )
+        for sm in mr.sample_matches:
+            if sm.path_index is not None:
+                self.assertEqual(mr.path[sm.path_index], sm.segment)
+        self.assertEqual(mr.sample_matches[0].path_index, 0)
+        self.assertEqual(mr.sample_matches[-1].path_index, 2)
+        kept_mid = [
+            sm for sm in mr.sample_matches
+            if sm.segment == (1, 2, 0) and sm.path_index is not None
+        ]
+        self.assertGreaterEqual(len(kept_mid), 1)
+        self.assertTrue(all(sm.path_index == 1 for sm in kept_mid))
+
+        bounce_only_dg = _line_graph([(0.0, 0.0), (60.0, 0.0)], bidirectional=True)
+        bounce_only = LineString([(0.0, 0.0), (60.0, 0.0), (0.0, 0.0)])
+        empty_mr = match_routes_detailed(
+            {'bb': bounce_only}, bounce_only_dg, increment=20.0, scope=5.0
+        )['bb']
+        self.assertEqual(empty_mr.path, [])
+        self.assertGreaterEqual(len(empty_mr.sample_matches), 2)
+        self.assertTrue(all(sm.path_index is None for sm in empty_mr.sample_matches))
+
     def test_get_matched_routes_topology(self):
         lines = [
             LineString([[0, 0], [0, 300]]),
