@@ -93,6 +93,54 @@ class MatchTestCase(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             single.path = []
 
+    def test_match_routes_detailed_terminal_stripping_sets_none_and_shifts_indices(self):
+        dg = nx.MultiDiGraph()
+        coords = [(0.0, 0.0), (50.0, 0.0), (150.0, 0.0), (250.0, 0.0), (300.0, 0.0)]
+        for idx, (x, y) in enumerate(coords):
+            dg.add_node(idx, x=x, y=y)
+        for u, v, is_term in [
+            (0, 1, True),
+            (1, 2, False),
+            (2, 3, False),
+            (3, 4, True),
+        ]:
+            geom = LineString([coords[u], coords[v]])
+            dg.add_edge(u, v, geom=geom, length=geom.length, terminal=is_term)
+
+        only_term = nx.MultiDiGraph()
+        only_term.add_node(0, x=0.0, y=0.0)
+        only_term.add_node(1, x=50.0, y=0.0)
+        tgeom = LineString([(0.0, 0.0), (50.0, 0.0)])
+        only_term.add_edge(0, 1, geom=tgeom, length=tgeom.length, terminal=True)
+
+        route = LineString([(0.0, 0.0), (300.0, 0.0)])
+        mr = match_routes_detailed({'r': route}, dg, increment=60.0, scope=30.0)['r']
+        legacy = getMatchedRoutes({'r': route}, dg, increment=60.0, scope=30.0)['r']
+
+        self.assertEqual(mr.path, legacy)
+        self.assertEqual(mr.path, [(1, 2, 0), (2, 3, 0)])
+        self.assertEqual(mr.sample_matches[0].segment, (0, 1, 0))
+        self.assertIsNone(mr.sample_matches[0].path_index)
+        self.assertEqual(mr.sample_matches[-1].segment, (3, 4, 0))
+        self.assertIsNone(mr.sample_matches[-1].path_index)
+
+        kept = [sm for sm in mr.sample_matches if sm.path_index is not None]
+        self.assertGreaterEqual(len(kept), 1)
+        for sm in kept:
+            self.assertEqual(mr.path[sm.path_index], sm.segment)
+        self.assertIn(0, {sm.path_index for sm in kept})
+        self.assertIn(1, {sm.path_index for sm in kept})
+
+        empty_mr = match_routes_detailed(
+            {'t': LineString([(0.0, 0.0), (50.0, 0.0)])},
+            only_term,
+            increment=60.0,
+            scope=30.0,
+        )['t']
+        self.assertEqual(empty_mr.path, [])
+        self.assertEqual(len(empty_mr.sample_matches), 2)
+        self.assertTrue(all(sm.path_index is None for sm in empty_mr.sample_matches))
+
     def test_get_matched_routes_topology(self):
         lines = [
             LineString([[0, 0], [0, 300]]),

@@ -433,8 +433,13 @@ def _reconstruct_path_detailed(predecessor, s, t, router, increment):
         cur = prev
         prev = predecessor[cur]
     raw_len = len(sequence)
-    sequence = [seg for seg in sequence if not router.is_terminal(seg)]
-    path = _prune_short_bounces(sequence, router, increment * 4.)
+    after_terminal = []
+    raw_to_after_terminal = [None] * raw_len
+    for raw_idx, seg in enumerate(sequence):
+        if not router.is_terminal(seg):
+            raw_to_after_terminal[raw_idx] = len(after_terminal)
+            after_terminal.append(seg)
+    path = _prune_short_bounces(after_terminal, router, increment * 4.)
     sample_matches = [
         SampleMatch(
             sample_distance=cand.sample_distance,
@@ -442,7 +447,7 @@ def _reconstruct_path_detailed(predecessor, s, t, router, increment):
             segment=cand.segment,
             offset=cand.offset,
             distance=cand.distance,
-            path_index=raw_len - 1 - rev_idx,
+            path_index=raw_to_after_terminal[raw_len - 1 - rev_idx],
         )
         for cand, rev_idx in reversed(cand_rev_indices)
     ]
