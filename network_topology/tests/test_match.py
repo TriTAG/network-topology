@@ -1,10 +1,18 @@
+import importlib.metadata
 import unittest
+from dataclasses import FrozenInstanceError
 
 import networkx as nx
 import numpy as np
 from shapely.geometry import LineString, Point
 
-from network_topology import getMatchedRoutes, getNetworkTopology
+from network_topology import (
+    MatchedRoute,
+    SampleMatch,
+    getMatchedRoutes,
+    getNetworkTopology,
+    match_routes_detailed,
+)
 from network_topology.match import (
     Candidate,
     GraphRouter,
@@ -29,6 +37,207 @@ def _line_graph(coords, bidirectional=False):
 
 
 class MatchTestCase(unittest.TestCase):
+
+    def test_package_exposes_metadata_version(self):
+        import network_topology
+
+        self.assertEqual(
+            network_topology.__version__,
+            importlib.metadata.version('network-topology'),
+        )
+        self.assertTrue(network_topology.__version__)
+
+    def test_match_routes_detailed_returns_provenance_and_matches_wrapper(self):
+        dg = _line_graph([(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0)])
+        routes = {
+            'multi': LineString([[0.0, 5.0], [300.0, 5.0]]),
+            'single': LineString([[20.0, 2.0], [80.0, 2.0]]),
+        }
+
+        detailed = match_routes_detailed(routes, dg, increment=60.0, scope=30.0)
+        legacy = getMatchedRoutes(routes, dg, increment=60.0, scope=30.0)
+
+        self.assertEqual({k: mr.path for k, mr in detailed.items()}, legacy)
+
+        multi = detailed['multi']
+        self.assertIsInstance(multi, MatchedRoute)
+        self.assertEqual(multi.path, [(0, 1, 0), (1, 2, 0), (2, 3, 0)])
+        self.assertGreaterEqual(len(multi.sample_matches), 2)
+        self.assertEqual(multi.sample_matches[0].sample_distance, 0.0)
+        self.assertEqual(multi.sample_matches[-1].sample_distance, 300.0)
+
+        dists = [sm.sample_distance for sm in multi.sample_matches]
+        self.assertEqual(dists, sorted(dists))
+        for sm in multi.sample_matches:
+            self.assertIsInstance(sm, SampleMatch)
+            self.assertAlmostEqual(sm.distance, 5.0)
+            self.assertAlmostEqual(sm.point.x, sm.sample_distance)
+            self.assertAlmostEqual(sm.point.y, 5.0)
+            self.assertIsNotNone(sm.path_index)
+            self.assertEqual(multi.path[sm.path_index], sm.segment)
+            expected_offset = sm.sample_distance - sm.segment[0] * 100.0
+            self.assertAlmostEqual(sm.offset, expected_offset)
+
+        single = detailed['single']
+        self.assertEqual(single.path, [(0, 1, 0)])
+        self.assertEqual(len(single.sample_matches), 2)
+        self.assertEqual(single.sample_matches[0].sample_distance, 0.0)
+        self.assertEqual(single.sample_matches[-1].sample_distance, 60.0)
+        for sm in single.sample_matches:
+            self.assertEqual(sm.segment, (0, 1, 0))
+            self.assertEqual(sm.path_index, 0)
+            self.assertAlmostEqual(sm.distance, 2.0)
+
+        with self.assertRaises(FrozenInstanceError):
+            single.sample_matches[0].path_index = 1
+        with self.assertRaises(FrozenInstanceError):
+            single.path = []
+
+    def test_match_routes_detailed_terminal_stripping_sets_none_and_shifts_indices(self):
+        dg = nx.MultiDiGraph()
+        coords = [(0.0, 0.0), (50.0, 0.0), (150.0, 0.0), (250.0, 0.0), (300.0, 0.0)]
+        for idx, (x, y) in enumerate(coords):
+            dg.add_node(idx, x=x, y=y)
+        for u, v, is_term in [
+            (0, 1, True),
+            (1, 2, False),
+            (2, 3, False),
+            (3, 4, True),
+        ]:
+            geom = LineString([coords[u], coords[v]])
+            dg.add_edge(u, v, geom=geom, length=geom.length, terminal=is_term)
+
+        only_term = nx.MultiDiGraph()
+        only_term.add_node(0, x=0.0, y=0.0)
+        only_term.add_node(1, x=50.0, y=0.0)
+        tgeom = LineString([(0.0, 0.0), (50.0, 0.0)])
+        only_term.add_edge(0, 1, geom=tgeom, length=tgeom.length, terminal=True)
+
+        route = LineString([(0.0, 0.0), (300.0, 0.0)])
+        mr = match_routes_detailed({'r': route}, dg, increment=60.0, scope=30.0)['r']
+        legacy = getMatchedRoutes({'r': route}, dg, increment=60.0, scope=30.0)['r']
+
+        self.assertEqual(mr.path, legacy)
+        self.assertEqual(mr.path, [(1, 2, 0), (2, 3, 0)])
+        self.assertEqual(mr.sample_matches[0].segment, (0, 1, 0))
+        self.assertIsNone(mr.sample_matches[0].path_index)
+        self.assertEqual(mr.sample_matches[-1].segment, (3, 4, 0))
+        self.assertIsNone(mr.sample_matches[-1].path_index)
+
+        kept = [sm for sm in mr.sample_matches if sm.path_index is not None]
+        self.assertGreaterEqual(len(kept), 1)
+        for sm in kept:
+            self.assertEqual(mr.path[sm.path_index], sm.segment)
+        self.assertIn(0, {sm.path_index for sm in kept})
+        self.assertIn(1, {sm.path_index for sm in kept})
+
+        empty_mr = match_routes_detailed(
+            {'t': LineString([(0.0, 0.0), (50.0, 0.0)])},
+            only_term,
+            increment=60.0,
+            scope=30.0,
+        )['t']
+        self.assertEqual(empty_mr.path, [])
+        self.assertEqual(len(empty_mr.sample_matches), 2)
+        self.assertTrue(all(sm.path_index is None for sm in empty_mr.sample_matches))
+
+    def test_match_routes_detailed_short_bounce_pruning_sets_none_and_shifts_indices(self):
+        dg = _line_graph(
+            [(0.0, 0.0), (100.0, 0.0), (160.0, 0.0), (260.0, 0.0)],
+            bidirectional=True,
+        )
+        route = LineString([
+            (0.0, 0.0),
+            (100.0, 0.0),
+            (160.0, 0.0),
+            (100.0, 0.0),
+            (160.0, 0.0),
+            (260.0, 0.0),
+        ])
+        mr = match_routes_detailed({'b': route}, dg, increment=25.0, scope=15.0)['b']
+        legacy = getMatchedRoutes({'b': route}, dg, increment=25.0, scope=15.0)['b']
+
+        self.assertEqual(mr.path, legacy)
+        self.assertEqual(mr.path, [(0, 1, 0), (1, 2, 0), (2, 3, 0)])
+
+        pruned = [sm for sm in mr.sample_matches if sm.path_index is None]
+        self.assertGreaterEqual(len(pruned), 2)
+        self.assertEqual(
+            {(sm.segment) for sm in pruned},
+            {(1, 2, 0), (2, 1, 0)},
+        )
+        for sm in mr.sample_matches:
+            if sm.path_index is not None:
+                self.assertEqual(mr.path[sm.path_index], sm.segment)
+        self.assertEqual(mr.sample_matches[0].path_index, 0)
+        self.assertEqual(mr.sample_matches[-1].path_index, 2)
+        kept_mid = [
+            sm for sm in mr.sample_matches
+            if sm.segment == (1, 2, 0) and sm.path_index is not None
+        ]
+        self.assertGreaterEqual(len(kept_mid), 1)
+        self.assertTrue(all(sm.path_index == 1 for sm in kept_mid))
+
+        bounce_only_dg = _line_graph([(0.0, 0.0), (60.0, 0.0)], bidirectional=True)
+        bounce_only = LineString([(0.0, 0.0), (60.0, 0.0), (0.0, 0.0)])
+        empty_mr = match_routes_detailed(
+            {'bb': bounce_only}, bounce_only_dg, increment=20.0, scope=5.0
+        )['bb']
+        self.assertEqual(empty_mr.path, [])
+        self.assertGreaterEqual(len(empty_mr.sample_matches), 2)
+        self.assertTrue(all(sm.path_index is None for sm in empty_mr.sample_matches))
+
+    def test_match_routes_detailed_empty_and_unmatched_inputs(self):
+        dg = _line_graph([(0.0, 0.0), (100.0, 0.0)])
+        self.assertEqual(match_routes_detailed({}, dg), {})
+
+        empty_graph = nx.MultiDiGraph()
+        res_empty = match_routes_detailed(
+            {'r': LineString([(0.0, 0.0), (100.0, 0.0)])},
+            empty_graph,
+            increment=50.0,
+            scope=30.0,
+        )
+        self.assertEqual(res_empty['r'], MatchedRoute(path=[], sample_matches=[]))
+
+        res_far = match_routes_detailed(
+            {'far': LineString([(0.0, 500.0), (100.0, 500.0)])},
+            dg,
+            increment=50.0,
+            scope=30.0,
+        )
+        self.assertEqual(res_far['far'], MatchedRoute(path=[], sample_matches=[]))
+        self.assertEqual(
+            getMatchedRoutes(
+                {'far': LineString([(0.0, 500.0), (100.0, 500.0)])},
+                dg,
+                increment=50.0,
+                scope=30.0,
+            ),
+            {'far': []},
+        )
+
+    def test_match_routes_detailed_topology_invariants(self):
+        lines = [
+            LineString([[0, 0], [0, 300]]),
+            LineString([[0, 150], [250, 150]]),
+        ]
+        dg = getNetworkTopology(lines, turnThreshold=30, thickness=10)
+        routes = {
+            'branch': LineString([[0, 0], [0, 150], [250, 150]]),
+        }
+        detailed = match_routes_detailed(routes, dg, increment=50.0, scope=30.0)
+        legacy = getMatchedRoutes(routes, dg, increment=50.0, scope=30.0)
+        mr = detailed['branch']
+        self.assertEqual(mr.path, legacy['branch'])
+        self.assertGreaterEqual(len(mr.sample_matches), 2)
+        dists = [sm.sample_distance for sm in mr.sample_matches]
+        self.assertEqual(dists, sorted(dists))
+        self.assertEqual(dists[0], 0.0)
+        self.assertAlmostEqual(dists[-1], routes['branch'].length)
+        for sm in mr.sample_matches:
+            if sm.path_index is not None:
+                self.assertEqual(mr.path[sm.path_index], sm.segment)
 
     def test_get_matched_routes_topology(self):
         lines = [

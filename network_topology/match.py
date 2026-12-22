@@ -28,6 +28,7 @@ class Candidate:
     offset: float = 0.0
     distance: float = 0.0
     remaining: float = 0.0
+    sample_distance: float = 0.0
     start: bool = False
     end: bool = False
 
@@ -40,6 +41,26 @@ class Candidate:
     def emission_cost(self):
         """Gaussian emission cost from perpendicular distance."""
         return self.distance ** 2. * INVERSE_2_SIGMA_SQUARED
+
+
+@dataclass(frozen=True)
+class SampleMatch:
+    """Winning match provenance for a sampled observation along a polyline."""
+
+    sample_distance: float
+    point: Point
+    segment: tuple
+    offset: float
+    distance: float
+    path_index: int | None = None
+
+
+@dataclass(frozen=True)
+class MatchedRoute:
+    """Matched Path paired with ordered per-sample match provenance."""
+
+    path: list[tuple]
+    sample_matches: list[SampleMatch]
 
 
 class GraphRouter:
@@ -225,18 +246,25 @@ class GraphRouter:
         return delta * INVERSE_BETA
 
 
-def getMatchedRoutes(lineStrings, DG, increment=100., scope=30., seed=0):
-    """List the segments/edges that best match each linestring."""
+def match_routes_detailed(lineStrings, DG, increment=100., scope=30., seed=0):
+    """Match each linestring and return its Matched Path and sample provenance."""
     router = GraphRouter(DG)
     rng = seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed)
-    paths = {}
+    results = {}
     for i, ls in lineStrings.items():
         logger.info('Matching shape {}'.format(i))
         samples = _sample_polyline(ls, increment=increment, scope=scope, rng=rng)
         adjacency_list, s, t = _build_trellis(router, samples, scope=scope)
-        path = _viterbi_search(adjacency_list, s, t, router, increment)
-        paths[i] = path
-    return paths
+        results[i] = _viterbi_search_detailed(adjacency_list, s, t, router, increment)
+    return results
+
+
+def getMatchedRoutes(lineStrings, DG, increment=100., scope=30., seed=0):
+    """List the segments/edges that best match each linestring."""
+    detailed = match_routes_detailed(
+        lineStrings, DG, increment=increment, scope=scope, seed=seed
+    )
+    return {k: mr.path for k, mr in detailed.items()}
 
 
 def _getDirection(line, distance, length=None):
@@ -254,7 +282,7 @@ def _getDirection(line, distance, length=None):
 
 
 def _sample_polyline(lineString, increment, scope, rng):
-    """Sample (point, direction) observations along a polyline, avoiding corners."""
+    """Sample (point, direction, distance) observations along a polyline, avoiding corners."""
     totalLength = lineString.length
     simpleLine = lineString.simplify(scope / 2.)
     corner_coords = simpleLine.coords[1:-1]
@@ -268,7 +296,8 @@ def _sample_polyline(lineString, increment, scope, rng):
     scope_sq = scope * scope
 
     points = [(Point(lineString.coords[0]),
-               _getDirection(lineString, 0, length=totalLength))]
+               _getDirection(lineString, 0, length=totalLength),
+               0.0)]
     searchRange = [increment, min(increment * 2.0, totalLength - increment)]
     failureCount = 0
     while searchRange[1] > searchRange[0]:
@@ -286,16 +315,17 @@ def _sample_polyline(lineString, increment, scope, rng):
                            min(searchRange[1] + scope, totalLength - increment)]
             failureCount = 0
         if not collision:
-            points.append((p, _getDirection(lineString, d, length=totalLength)))
+            points.append((p, _getDirection(lineString, d, length=totalLength), d))
             searchRange = [d + increment,
                            min(d + 2. * increment, totalLength - increment)]
     points.append((Point(lineString.coords[-1]),
-                   _getDirection(lineString, totalLength, length=totalLength)))
+                   _getDirection(lineString, totalLength, length=totalLength),
+                   float(totalLength)))
     return points
 
 
 def _build_trellis(router, samples, scope):
-    """Build a layered Candidate Trellis from sampled (point, direction) pairs."""
+    """Build a layered Candidate Trellis from sampled observations."""
     adjacency_list = {}
     s = Candidate(start=True)
     t = Candidate(end=True)
@@ -303,7 +333,7 @@ def _build_trellis(router, samples, scope):
     adjacency_list[t] = []
 
     last_idx = len(samples) - 1
-    for pt_idx, (p, pdir) in enumerate(samples):
+    for pt_idx, (p, pdir, sample_distance) in enumerate(samples):
         is_endpoint = pt_idx == 0 or pt_idx == last_idx
         nextRound = []
         for segment, geom, length, dist in router.edges_within(
@@ -319,6 +349,7 @@ def _build_trellis(router, samples, scope):
                         offset=offset,
                         distance=dist,
                         remaining=length - offset,
+                        sample_distance=sample_distance,
                     )
                 )
         if nextRound:
@@ -332,6 +363,10 @@ def _build_trellis(router, samples, scope):
 
 
 def _viterbi_search(adjacency_list, s, t, router, increment):
+    return _viterbi_search_detailed(adjacency_list, s, t, router, increment).path
+
+
+def _viterbi_search_detailed(adjacency_list, s, t, router, increment):
     # With credit to the "Map Matching in a Programmer's Perspective" guide
     # in Valhalla by Mapzen:
     # https://github.com/valhalla/meili/blob/master/docs/meili/algorithms.md
@@ -363,11 +398,11 @@ def _viterbi_search(adjacency_list, s, t, router, increment):
                 predecessor[v] = u
                 heappush(heap, (new_cost, next(counter), v))
 
-    return _reconstruct_path(predecessor, s, t, router, increment)
+    return _reconstruct_path_detailed(predecessor, s, t, router, increment)
 
 
-def _prune_short_bounces(sequence, router, max_bounce_length):
-    """Remove adjacent short out-and-back edge pairs."""
+def _find_short_bounce_indices(sequence, router, max_bounce_length):
+    """Return indices of adjacent short out-and-back edge pairs."""
     duplicates = set()
     last_index = -10
     for i, (s1, s2) in enumerate(zip(sequence[:-1], sequence[1:])):
@@ -378,12 +413,21 @@ def _prune_short_bounces(sequence, router, max_bounce_length):
                 duplicates.add(i)
                 duplicates.add(i + 1)
                 last_index = i + 1
+    return duplicates
+
+
+def _prune_short_bounces(sequence, router, max_bounce_length):
+    """Remove adjacent short out-and-back edge pairs."""
+    duplicates = _find_short_bounce_indices(sequence, router, max_bounce_length)
     return [seg for i, seg in enumerate(sequence) if i not in duplicates]
 
 
-def _reconstruct_path(predecessor, s, t, router, increment):
+def _reconstruct_path_detailed(predecessor, s, t, router, increment):
     cur = predecessor[t]
+    if cur is s:
+        return MatchedRoute(path=[], sample_matches=[])
     sequence = [cur.segment]
+    cand_rev_indices = [(cur, 0)]
     prev = predecessor[cur]
     while prev is not s:
         if not (prev.segment == cur.segment and prev.offset <= cur.offset):
@@ -393,7 +437,41 @@ def _reconstruct_path(predecessor, s, t, router, increment):
                     sequence = cVal + sequence
         if len(sequence) == 0 or sequence[0] != prev.segment:
             sequence.insert(0, prev.segment)
+        cand_rev_indices.append((prev, len(sequence) - 1))
         cur = prev
         prev = predecessor[cur]
-    sequence = [seg for seg in sequence if not router.is_terminal(seg)]
-    return _prune_short_bounces(sequence, router, increment * 4.)
+    raw_len = len(sequence)
+    after_terminal = []
+    raw_to_after_terminal = [None] * raw_len
+    for raw_idx, seg in enumerate(sequence):
+        if not router.is_terminal(seg):
+            raw_to_after_terminal[raw_idx] = len(after_terminal)
+            after_terminal.append(seg)
+    duplicates = _find_short_bounce_indices(after_terminal, router, increment * 4.)
+    path = []
+    after_terminal_to_final = [None] * len(after_terminal)
+    for idx, seg in enumerate(after_terminal):
+        if idx not in duplicates:
+            after_terminal_to_final[idx] = len(path)
+            path.append(seg)
+    sample_matches = []
+    for cand, rev_idx in reversed(cand_rev_indices):
+        after_term_idx = raw_to_after_terminal[raw_len - 1 - rev_idx]
+        path_index = (
+            None if after_term_idx is None else after_terminal_to_final[after_term_idx]
+        )
+        sample_matches.append(
+            SampleMatch(
+                sample_distance=cand.sample_distance,
+                point=cand.measurement,
+                segment=cand.segment,
+                offset=cand.offset,
+                distance=cand.distance,
+                path_index=path_index,
+            )
+        )
+    return MatchedRoute(path=path, sample_matches=sample_matches)
+
+
+def _reconstruct_path(predecessor, s, t, router, increment):
+    return _reconstruct_path_detailed(predecessor, s, t, router, increment).path
