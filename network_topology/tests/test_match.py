@@ -1,11 +1,18 @@
 import importlib.metadata
 import unittest
+from dataclasses import FrozenInstanceError
 
 import networkx as nx
 import numpy as np
 from shapely.geometry import LineString, Point
 
-from network_topology import getMatchedRoutes, getNetworkTopology
+from network_topology import (
+    MatchedRoute,
+    SampleMatch,
+    getMatchedRoutes,
+    getNetworkTopology,
+    match_routes_detailed,
+)
 from network_topology.match import (
     Candidate,
     GraphRouter,
@@ -39,6 +46,52 @@ class MatchTestCase(unittest.TestCase):
             importlib.metadata.version('network-topology'),
         )
         self.assertTrue(network_topology.__version__)
+
+    def test_match_routes_detailed_returns_provenance_and_matches_wrapper(self):
+        dg = _line_graph([(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0)])
+        routes = {
+            'multi': LineString([[0.0, 5.0], [300.0, 5.0]]),
+            'single': LineString([[20.0, 2.0], [80.0, 2.0]]),
+        }
+
+        detailed = match_routes_detailed(routes, dg, increment=60.0, scope=30.0)
+        legacy = getMatchedRoutes(routes, dg, increment=60.0, scope=30.0)
+
+        self.assertEqual({k: mr.path for k, mr in detailed.items()}, legacy)
+
+        multi = detailed['multi']
+        self.assertIsInstance(multi, MatchedRoute)
+        self.assertEqual(multi.path, [(0, 1, 0), (1, 2, 0), (2, 3, 0)])
+        self.assertGreaterEqual(len(multi.sample_matches), 2)
+        self.assertEqual(multi.sample_matches[0].sample_distance, 0.0)
+        self.assertEqual(multi.sample_matches[-1].sample_distance, 300.0)
+
+        dists = [sm.sample_distance for sm in multi.sample_matches]
+        self.assertEqual(dists, sorted(dists))
+        for sm in multi.sample_matches:
+            self.assertIsInstance(sm, SampleMatch)
+            self.assertAlmostEqual(sm.distance, 5.0)
+            self.assertAlmostEqual(sm.point.x, sm.sample_distance)
+            self.assertAlmostEqual(sm.point.y, 5.0)
+            self.assertIsNotNone(sm.path_index)
+            self.assertEqual(multi.path[sm.path_index], sm.segment)
+            expected_offset = sm.sample_distance - sm.segment[0] * 100.0
+            self.assertAlmostEqual(sm.offset, expected_offset)
+
+        single = detailed['single']
+        self.assertEqual(single.path, [(0, 1, 0)])
+        self.assertEqual(len(single.sample_matches), 2)
+        self.assertEqual(single.sample_matches[0].sample_distance, 0.0)
+        self.assertEqual(single.sample_matches[-1].sample_distance, 60.0)
+        for sm in single.sample_matches:
+            self.assertEqual(sm.segment, (0, 1, 0))
+            self.assertEqual(sm.path_index, 0)
+            self.assertAlmostEqual(sm.distance, 2.0)
+
+        with self.assertRaises(FrozenInstanceError):
+            single.sample_matches[0].path_index = 1
+        with self.assertRaises(FrozenInstanceError):
+            single.path = []
 
     def test_get_matched_routes_topology(self):
         lines = [
