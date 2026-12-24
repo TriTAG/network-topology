@@ -17,6 +17,16 @@ SIGMA_Z = 4.07
 BETA = 3
 INVERSE_2_SIGMA_SQUARED = 1. / (SIGMA_Z ** 2. * 2.)
 INVERSE_BETA = 1. / BETA
+# Small tie-breaker penalty per edge transition to avoid switching between
+# opposite directed edges unnecessarily when route distances match.
+_EDGE_CROSSING_BIAS = 0.001
+# Random corner-avoidance rejections within one sampling window before falling
+# back to the farthest-from-corner probe point in that window.
+_MAX_CORNER_REJECTIONS = 20
+# Number of evenly spaced probe points evaluated in the corner-avoidance fallback.
+_FALLBACK_GRID_POINTS = 9
+# Upper bound multiplier for each sampling window ([d + increment, d + 2 * increment]).
+_SEARCH_WINDOW_END_MULT = 2.0
 
 
 @dataclass(frozen=True)
@@ -28,7 +38,7 @@ class Candidate:
     offset: float = 0.0
     distance: float = 0.0
     remaining: float = 0.0
-    sample_distance: float = 0.0
+    sample_distance: float | None = None
     start: bool = False
     end: bool = False
 
@@ -239,10 +249,14 @@ class GraphRouter:
         if next_cand.measurement is None:
             return prev_cand.remaining
         route_distance, crossed = self.candidate_route_distance(prev_cand, next_cand)
-        delta = abs(route_distance - prev_cand.measurement.distance(next_cand.measurement))
+        if prev_cand.sample_distance is not None and next_cand.sample_distance is not None:
+            expected_distance = abs(next_cand.sample_distance - prev_cand.sample_distance)
+        else:
+            expected_distance = prev_cand.measurement.distance(next_cand.measurement)
+        delta = abs(route_distance - expected_distance)
         # Apply a small bias against changing edges, to avoid switching between
         # opposite edges unnecessarily.
-        delta += .001 * crossed
+        delta += _EDGE_CROSSING_BIAS * crossed
         return delta * INVERSE_BETA
 
 
@@ -298,7 +312,7 @@ def _sample_polyline(lineString, increment, scope, rng):
     points = [(Point(lineString.coords[0]),
                _getDirection(lineString, 0, length=totalLength),
                0.0)]
-    searchRange = [increment, min(increment * 2.0, totalLength - increment)]
+    searchRange = [increment, min(increment * _SEARCH_WINDOW_END_MULT, totalLength - increment)]
     failureCount = 0
     while searchRange[1] > searchRange[0]:
         d = float(rng.uniform(*searchRange))
@@ -310,14 +324,30 @@ def _sample_polyline(lineString, increment, scope, rng):
             if np.any((dx * dx + dy * dy) < scope_sq):
                 failureCount += 1
                 collision = True
-        if failureCount >= 20:
-            searchRange = [searchRange[1],
-                           min(searchRange[1] + scope, totalLength - increment)]
+        if failureCount >= _MAX_CORNER_REJECTIONS:
+            grid = np.linspace(searchRange[0], searchRange[1], _FALLBACK_GRID_POINTS)
+            best_d = float(grid[len(grid) // 2])
+            if corner_x is not None:
+                best_min_d2 = -1.0
+                for gd in grid:
+                    gp = lineString.interpolate(float(gd))
+                    min_d2 = float(np.min((corner_x - gp.x) ** 2 + (corner_y - gp.y) ** 2))
+                    if min_d2 > best_min_d2:
+                        best_min_d2 = min_d2
+                        best_d = float(gd)
+            bp = lineString.interpolate(best_d)
+            points.append((bp, _getDirection(lineString, best_d, length=totalLength), best_d))
+            searchRange = [
+                best_d + increment,
+                min(best_d + _SEARCH_WINDOW_END_MULT * increment, totalLength - increment),
+            ]
             failureCount = 0
-        if not collision:
+        elif not collision:
             points.append((p, _getDirection(lineString, d, length=totalLength), d))
-            searchRange = [d + increment,
-                           min(d + 2. * increment, totalLength - increment)]
+            searchRange = [
+                d + increment,
+                min(d + _SEARCH_WINDOW_END_MULT * increment, totalLength - increment),
+            ]
     points.append((Point(lineString.coords[-1]),
                    _getDirection(lineString, totalLength, length=totalLength),
                    float(totalLength)))
@@ -462,7 +492,7 @@ def _reconstruct_path_detailed(predecessor, s, t, router, increment):
         )
         sample_matches.append(
             SampleMatch(
-                sample_distance=cand.sample_distance,
+                sample_distance=0.0 if cand.sample_distance is None else cand.sample_distance,
                 point=cand.measurement,
                 segment=cand.segment,
                 offset=cand.offset,
