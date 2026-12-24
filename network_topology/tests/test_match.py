@@ -422,6 +422,135 @@ class MatchTestCase(unittest.TestCase):
         self.assertEqual(path, [(0, 1, 0), (1, 2, 0)])
         self.assertEqual(router.calls.count(((0, 1, 0), (1, 2, 0))), 1)
 
+    def test_sample_polyline_emits_fallback_in_dense_corner_loop(self):
+        # 200 m approach, 60x70 m tight loop (260 m total, every leg < 2 * scope), 270 m exit
+        ls = LineString([
+            (0.0, 0.0),
+            (200.0, 0.0),
+            (200.0, 60.0),
+            (270.0, 60.0),
+            (270.0, 0.0),
+            (200.0, 0.0),
+            (470.0, 0.0),
+        ])
+        increment = 50.0
+        scope = 35.0
+        samples = _sample_polyline(ls, increment=increment, scope=scope, rng=np.random.default_rng(0))
+        dists = [d for _, _, d in samples]
+        self.assertTrue(
+            any(200.0 < d < 460.0 for d in dists),
+            f'Expected at least one sample inside the tight loop (200..460 m), got {dists}',
+        )
+        max_gap = max(b - a for a, b in zip(dists[:-1], dists[1:]))
+        self.assertLessEqual(max_gap, 3.0 * increment, f'Sample gap too large: {dists}')
+
+    def test_get_matched_routes_follows_tight_off_street_loop_detour(self):
+        dg = nx.MultiDiGraph()
+        coords = {
+            0: (0.0, 0.0),
+            1: (200.0, 0.0),
+            2: (400.0, 0.0),
+            3: (200.0, 60.0),
+            4: (270.0, 60.0),
+            5: (270.0, 0.0),
+        }
+        for nid, (x, y) in coords.items():
+            dg.add_node(nid, x=x, y=y)
+        for u, v in [(0, 1), (1, 2), (1, 3), (3, 4), (4, 5), (5, 1)]:
+            geom = LineString([coords[u], coords[v]])
+            rev = LineString([coords[v], coords[u]])
+            dg.add_edge(u, v, key=0, geom=geom, length=geom.length, terminal=False)
+            dg.add_edge(v, u, key=0, geom=rev, length=rev.length, terminal=False)
+
+        loop_edges = [(1, 3, 0), (3, 4, 0), (4, 5, 0), (5, 1, 0)]
+        for shift in (0.0, 10.0, 20.0, 30.0, 40.0):
+            route = LineString([
+                (shift, 0.0),
+                (200.0, 0.0),
+                (200.0, 60.0),
+                (270.0, 60.0),
+                (270.0, 0.0),
+                (200.0, 0.0),
+                (400.0, 0.0),
+            ])
+            path = getMatchedRoutes({'r': route}, dg, increment=50.0, scope=35.0)['r']
+            self.assertEqual(
+                path,
+                [(0, 1, 0), *loop_edges, (1, 2, 0)],
+                f'Shift {shift}m skipped or mis-matched tight loop: {path}',
+            )
+
+    def test_transition_cost_uses_sample_distance_and_falls_back_to_euclidean(self):
+        dg = nx.MultiDiGraph()
+        coords = {
+            0: (0.0, 0.0),
+            1: (200.0, 0.0),
+            2: (400.0, 0.0),
+            3: (200.0, 60.0),
+            4: (270.0, 60.0),
+            5: (270.0, 0.0),
+        }
+        for nid, (x, y) in coords.items():
+            dg.add_node(nid, x=x, y=y)
+        for u, v in [(0, 1), (1, 2), (1, 3), (3, 4), (4, 5), (5, 1)]:
+            geom = LineString([coords[u], coords[v]])
+            rev = LineString([coords[v], coords[u]])
+            dg.add_edge(u, v, key=0, geom=geom, length=geom.length, terminal=False)
+            dg.add_edge(v, u, key=0, geom=rev, length=rev.length, terminal=False)
+
+        router = GraphRouter(dg)
+        # With sample_distance set, arc-length matches the 260 m loop detour
+        c_in = Candidate(
+            segment=(0, 1, 0),
+            measurement=Point(195.0, 0.0),
+            offset=195.0,
+            remaining=5.0,
+            sample_distance=195.0,
+        )
+        c_loop = Candidate(
+            segment=(3, 4, 0),
+            measurement=Point(235.0, 60.0),
+            offset=35.0,
+            remaining=35.0,
+            sample_distance=295.0,
+        )
+        c_out = Candidate(
+            segment=(1, 2, 0),
+            measurement=Point(205.0, 0.0),
+            offset=5.0,
+            remaining=195.0,
+            sample_distance=465.0,
+        )
+        cost_via_loop = router.transition_cost(c_in, c_loop) + router.transition_cost(c_loop, c_out)
+        cost_skip = router.transition_cost(c_in, c_out)
+        self.assertLess(cost_via_loop, cost_skip)
+
+        # With default sample_distance=None, falls back to Euclidean chord distance
+        c_in_none = Candidate(
+            segment=(0, 1, 0),
+            measurement=Point(195.0, 0.0),
+            offset=195.0,
+            remaining=5.0,
+        )
+        c_loop_none = Candidate(
+            segment=(3, 4, 0),
+            measurement=Point(235.0, 60.0),
+            offset=35.0,
+            remaining=35.0,
+        )
+        c_out_none = Candidate(
+            segment=(1, 2, 0),
+            measurement=Point(205.0, 0.0),
+            offset=5.0,
+            remaining=195.0,
+        )
+        self.assertIsNone(c_in_none.sample_distance)
+        cost_via_loop_none = router.transition_cost(c_in_none, c_loop_none) + router.transition_cost(
+            c_loop_none, c_out_none
+        )
+        cost_skip_none = router.transition_cost(c_in_none, c_out_none)
+        self.assertLess(cost_skip_none, cost_via_loop_none)
+
 
 if __name__ == '__main__':
     unittest.main()
