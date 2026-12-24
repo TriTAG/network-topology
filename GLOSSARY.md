@@ -10,6 +10,10 @@ Extracting a simplified planar transit or road network from overlapping route po
 A shared right-of-way formed where one or more overlapping source polylines are buffered and merged into a single planar ribbon.
 _Avoid_: Road, ribbon, buffer
 
+**Carriageway**:
+One direction of a divided highway, drawn as its own source polyline and separated from the opposite direction by a median.
+_Avoid_: Side, lane, half
+
 **Polygon Mesh**:
 A planar subdivision of the buffered **Corridor** area into adjacent polygons whose dual adjacency represents the connectivity of the network.
 _Avoid_: Triangulation, poly graph, TG

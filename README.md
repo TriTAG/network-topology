@@ -81,6 +81,7 @@ network_topology.getNetworkTopology(
     debugFolder=None,
     mergeGap=0.0,
     debugSink=None,
+    carriagewayGap=0.0,
 ) -> networkx.MultiDiGraph
 ```
 
@@ -98,6 +99,7 @@ Collapses an iterable of `shapely.geometry.LineString` objects into a simplified
 | `debugFolder` | `str \| None` | `None` | Optional existing directory path where intermediate planar GeoJSON snapshots (`bigshape.geojson`, `triangles.geojson`, `polygons.geojson`) are written via `GeoJSONDebugSink`. |
 | `mergeGap` | `float` | `0.0` | Maximum gap width (in planar units) for morphological closing of long, narrow slivers between side-by-side corridors (e.g., a rail corridor running parallel to a street) while leaving compact gaps such as terminal loops open. `0.0` disables gap filling. |
 | `debugSink` | `Callable[[str, Any], None] \| None` | `None` | Optional debug observer (such as `GeoJSONDebugSink(folder, projector=...)` or `MemoryDebugSink()`) receiving planar Shapely geometries for `'bigshape'`, `'triangles'`, and `'polygons'`. |
+| `carriagewayGap` | `float` | `0.0` | Largest distance (in planar units) between the two carriageways of a divided highway that are joined into one edge. Relies on line direction: only lines heading opposite ways are joined, so nearby streets that carry both directions stay separate. The median may widen to twice this between two joined stretches. `0.0` disables it. Matched lines can end up `carriagewayGap` from the joined edge, so pass at least `scope=carriagewayGap + thickness / 2` to `getMatchedRoutes`. |
 
 #### Return Value
 
@@ -150,7 +152,7 @@ A dictionary `{id: [(u, v, key), ...]}` mapping each input key to its matched se
 
 ### 1. Topology Extraction (`network_topology/topo.py`)
 
-1. **Buffering & Union (`_makeBufferedShape`):** Each polyline is buffered by `thickness / 2` and unioned into a single footprint polygon. If `mergeGap > 0`, `_fillNarrowGaps` applies morphological closing and fills only thin sliver gaps (mean width ≤ `mergeGap / 4`). Interior holes with perimeter ≤ `minInnerPerimeter` are filled, and the footprint is simplified.
+1. **Buffering & Union (`_makeBufferedShape`):** Each polyline is buffered by `thickness / 2` and unioned into a single footprint polygon. If `mergeGap > 0`, `_fillNarrowGaps` applies morphological closing and fills only thin sliver gaps (mean width ≤ `mergeGap / 4`). If `carriagewayGap > 0`, `_carriagewayStrips` first adds the median between opposing carriageways to the footprint, with a wedge cut into each end so that the path forks gradually. Interior holes with perimeter ≤ `minInnerPerimeter` are filled, and the footprint is simplified.
 2. **Triangulation (`_triangulate`):** Runs constrained Delaunay triangulation (`triangle`) over the polygon boundaries, preserved holes, and polyline endpoints.
 3. **Polygon Mesh & Skeletonization (`PolygonMesh`):** Removes interior Steiner vertices by merging adjacent triangles into polygons, absorbs small leaf ears, collapses clusters of high-degree triangles, tidies T-intersections using circumcenter checks, and builds the medial-axis skeleton graph (attaching optional terminal points via `shapely.strtree.STRtree`).
 4. **Simplification (`_simplifyGraph`):** Converts the skeleton into a bidirectional `MultiDiGraph`, merges degree-2 non-terminal chains whose bend angle is below `turnThreshold`, and simplifies each edge's `LineString` geometry.

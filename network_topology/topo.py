@@ -19,13 +19,20 @@ logger.addHandler(logging.NullHandler())
 
 def getNetworkTopology(lineStrings, thickness=14.0, splitAtTeriminals=None,
                        turnThreshold=20.0, minInnerPerimeter=200,
-                       debugFolder=None, mergeGap=0.0, debugSink=None):
+                       debugFolder=None, mergeGap=0.0, debugSink=None,
+                       carriagewayGap=0.0):
     """Generate a bidirectional graph of the topology created by the lines.
 
     ``mergeGap`` (metres, 0 disables) joins corridors that run side by side
     with a narrow gap between them -- e.g. a rail line beside a road -- so they
     become a single edge instead of two parallel ones.  See
     ``_fillNarrowGaps``.
+
+    ``carriagewayGap`` (metres, 0 disables) joins the two carriageways of a
+    divided highway up to this far apart into a single edge.  Unlike
+    ``mergeGap`` it relies on the direction the lines are drawn in, so nearby
+    streets that carry both directions stay separate.  See
+    ``_carriagewayStrips``.
 
     ``debugSink`` is an optional callable ``(stage, geometry)`` notified with
     planar Shapely geometries at ``'bigshape'``, ``'triangles'``, and
@@ -37,7 +44,8 @@ def getNetworkTopology(lineStrings, thickness=14.0, splitAtTeriminals=None,
 
     lineStrings = list(lineStrings)
     big_shape = _makeBufferedShape(lineStrings, thickness, minInnerPerimeter,
-                                   mergeGap=mergeGap)
+                                   mergeGap=mergeGap,
+                                   carriagewayGap=carriagewayGap)
     if debugSink is not None:
         debugSink('bigshape', big_shape)
 
@@ -114,11 +122,172 @@ def _fillNarrowGaps(shape, mergeGap):
     return unary_union([shape] + fill)
 
 
+# Sampling interval along each line, as a fraction of carriagewayGap.
+_CARRIAGEWAY_STEP_FRAC = 0.25
+# Heading sectors used to thin out samples of lines that repeat each other.
+_CARRIAGEWAY_HEADING_BINS = 16
+# Opposing headings must be within 20 degrees of exactly antiparallel.
+_CARRIAGEWAY_MAX_COS = -np.cos(np.radians(20.0))
+# Thinning can leave neighbouring samples up to two steps apart, so look this
+# many steps ahead and behind for the opposite carriageway, and make each strip
+# piece reach the same distance along the road so that pieces overlap.
+_CARRIAGEWAY_REACH_STEPS = 1.5
+# A carriageway is straight enough when the chord across the widest median
+# considered, ahead and behind, is at least this fraction of the distance along
+# the line.  Loop ramps and roundabouts double back on themselves and are not.
+_CARRIAGEWAY_MIN_STRAIGHTNESS = 0.9
+# A strip must be this many times longer than its median is wide; shorter pairs
+# of opposing lines are roundabouts, terminal loops or intersection arms.
+_CARRIAGEWAY_MIN_ELONGATION = 5.0
+# A median may widen to this multiple of carriagewayGap between two stretches
+# that are already joined (e.g. around an interchange) without splitting them.
+_CARRIAGEWAY_WIDE_FACTOR = 2.0
+# Where a joined stretch ends, a wedge this many times longer than the median is
+# wide is cut back into it so that the path forks gradually.
+_CARRIAGEWAY_TAPER_LENGTH = 2.0
+
+
+def _sampleHeadings(lineStrings, step, window):
+    """Sample *lineStrings* every *step*, thinning lines that repeat each other.
+
+    Returns points, unit headings and whether the line is close to straight for
+    *window* on either side of each point.
+    """
+    points, headings, straight = [], [], []
+    for ls in lineStrings:
+        for part in getattr(ls, 'geoms', [ls]):
+            coords = shapely.get_coordinates(part)
+            dist = np.concatenate(
+                [[0.0], np.cumsum(np.hypot(*np.diff(coords, axis=0).T))])
+            total = dist[-1]
+            if total <= 0:
+                continue
+
+            def at(s, coords=coords, dist=dist):
+                return np.column_stack([np.interp(s, dist, coords[:, 0]),
+                                        np.interp(s, dist, coords[:, 1])])
+
+            n = int(np.ceil(total / step))
+            s = (np.arange(n) + 0.5) * total / n
+            lo = np.maximum(s - step / 2.0, 0.0)
+            hi = np.minimum(s + step / 2.0, total)
+            chord = at(hi) - at(lo)
+            length = np.hypot(*chord.T)
+            # A chord much shorter than its arc doubles back and has no heading.
+            ok = length > (hi - lo) / 2.0
+            points.append(at(s)[ok])
+            headings.append(chord[ok] / length[ok, None])
+            lo = np.maximum(s - window, 0.0)
+            hi = np.minimum(s + window, total)
+            span = np.hypot(*(at(hi) - at(lo)).T)
+            straight.append(
+                (span >= _CARRIAGEWAY_MIN_STRAIGHTNESS * (hi - lo))[ok])
+    if not points:
+        return np.empty((0, 2)), np.empty((0, 2)), np.empty(0, dtype=bool)
+    points = np.concatenate(points)
+    headings = np.concatenate(headings)
+    straight = np.concatenate(straight)
+    turn = np.arctan2(headings[:, 1], headings[:, 0]) / (2.0 * np.pi) + 0.5
+    key = np.column_stack([
+        np.floor(points / step),
+        np.floor(turn * _CARRIAGEWAY_HEADING_BINS) % _CARRIAGEWAY_HEADING_BINS,
+        straight,
+    ]).astype(np.int64)
+    _, keep = np.unique(key, axis=0, return_index=True)
+    return points[keep], headings[keep], straight[keep]
+
+
+def _carriagewayStrips(lineStrings, carriagewayGap, thickness):
+    """Return polygons spanning the median between opposing carriageways.
+
+    A sampled point belongs to a carriageway when the nearest line heading the
+    opposite way is more than ``thickness`` away: on an ordinary street the two
+    directions lie on top of each other, so streets and railways beside a
+    highway never pair with it.  Tight curves such as loop ramps are not
+    carriageways either.  Each carriageway point is joined to its nearest
+    opposing carriageway when that is within ``carriagewayGap``, and the joined
+    area is kept where it forms a long strip.  Wider stretches, up to
+    ``_CARRIAGEWAY_WIDE_FACTOR`` times the gap, are kept only where they link
+    two such strips.
+    """
+    step = carriagewayGap * _CARRIAGEWAY_STEP_FRAC
+    reach = step * _CARRIAGEWAY_REACH_STEPS
+    widest = carriagewayGap * _CARRIAGEWAY_WIDE_FACTOR
+    points, headings, straight = _sampleHeadings(lineStrings, step, widest)
+    if not len(points):
+        return []
+
+    geoms = shapely.points(points)
+    i, j = STRtree(geoms).query(geoms, predicate='dwithin',
+                                distance=float(np.hypot(widest, reach)))
+    opposing = np.einsum('ij,ij->i', headings[i], headings[j]) < _CARRIAGEWAY_MAX_COS
+    i, j = i[opposing], j[opposing]
+    delta = points[j] - points[i]
+    normals = np.column_stack([-headings[:, 1], headings[:, 0]])
+    along = np.abs(np.einsum('ij,ij->i', delta, headings[i]))
+    across = np.einsum('ij,ij->i', delta, normals[i])
+    beside = (along <= reach) & (np.abs(across) <= widest)
+    i, j, across = i[beside], j[beside], across[beside]
+
+    gap = np.full(len(points), np.inf)
+    np.minimum.at(gap, i, np.abs(across))
+    carriageway = (gap > thickness) & straight
+    paired = (np.abs(across) <= gap[i]) & carriageway[i] & carriageway[j]
+    i, across = i[paired], across[paired]
+    if not len(i):
+        return []
+
+    side = headings[i] * reach
+    foot = points[i] + normals[i] * across[:, None]
+    pieces = shapely.polygons(np.stack(
+        [points[i] - side, points[i] + side, foot + side, foot - side], axis=1))
+    narrow = np.abs(across) <= carriagewayGap
+
+    centres = points[i] + normals[i] * across[:, None] / 2.0
+    middles = shapely.points(centres)
+
+    def is_strip(poly):
+        shapely.prepare(poly)
+        width = np.abs(across[narrow][shapely.intersects(poly, middles[narrow])]).mean()
+        return poly.area >= _CARRIAGEWAY_MIN_ELONGATION * width * width
+
+    def parts(shapes):
+        merged = unary_union(shapes)
+        return [g for g in getattr(merged, 'geoms', [merged])
+                if g.geom_type == 'Polygon' and not g.is_empty]
+
+    strips = [g for g in parts(pieces[narrow]) if is_strip(g)]
+    if not strips:
+        return []
+    tree = STRtree(strips)
+    links = [g for g in parts(pieces[~narrow])
+             if len(tree.query(g, predicate='intersects')) > 1]
+    logger.info('Joining %d carriageway strips and %d wide medians',
+                len(strips), len(links))
+    joined = unary_union(strips + links)
+
+    # A piece is at an end when the joined area stops just ahead of it.
+    shapely.prepare(joined)
+    beyond = shapely.points(centres + 2.0 * side)
+    ends = shapely.intersects(joined, middles) & ~shapely.intersects(joined, beyond)
+    half_width = normals[i][ends] * across[ends, None] / 2.0
+    mouth = centres[ends] + 2.0 * side[ends]
+    apex = centres[ends] - (headings[i][ends] * np.abs(across[ends, None])
+                            * _CARRIAGEWAY_TAPER_LENGTH)
+    wedges = shapely.polygons(
+        np.stack([mouth - half_width, mouth + half_width, apex], axis=1))
+    tapered = joined.difference(unary_union(wedges))
+    return [g for g in getattr(tapered, 'geoms', [tapered])
+            if g.geom_type == 'Polygon' and not g.is_empty]
+
+
 def _makeBufferedShape(lineStrings, thickness=14.0, minInnerPerimeter=200,
-                       mergeGap=0.0):
+                       mergeGap=0.0, carriagewayGap=0.0):
     logger.info('Creating buffered shape')
     buf = thickness / 2.0
     bufferedShapes = [ls.buffer(buf, quad_segs=2, join_style=3) for ls in lineStrings]
+    if carriagewayGap and carriagewayGap > 0:
+        bufferedShapes += _carriagewayStrips(lineStrings, carriagewayGap, thickness)
     big_shape = unary_union(bufferedShapes)
     if mergeGap and mergeGap > 0:
         big_shape = _fillNarrowGaps(big_shape, mergeGap)
