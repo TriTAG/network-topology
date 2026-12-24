@@ -142,6 +142,9 @@ _CARRIAGEWAY_MIN_ELONGATION = 5.0
 # A median may widen to this multiple of carriagewayGap between two stretches
 # that are already joined (e.g. around an interchange) without splitting them.
 _CARRIAGEWAY_WIDE_FACTOR = 2.0
+# Where a joined stretch ends, a wedge this many times longer than the median is
+# wide is cut back into it so that the path forks gradually.
+_CARRIAGEWAY_TAPER_LENGTH = 2.0
 
 
 def _sampleHeadings(lineStrings, step, window):
@@ -240,7 +243,8 @@ def _carriagewayStrips(lineStrings, carriagewayGap, thickness):
         [points[i] - side, points[i] + side, foot + side, foot - side], axis=1))
     narrow = np.abs(across) <= carriagewayGap
 
-    middles = shapely.points(points[i] + normals[i] * across[:, None] / 2.0)
+    centres = points[i] + normals[i] * across[:, None] / 2.0
+    middles = shapely.points(centres)
 
     def is_strip(poly):
         shapely.prepare(poly)
@@ -260,7 +264,21 @@ def _carriagewayStrips(lineStrings, carriagewayGap, thickness):
              if len(tree.query(g, predicate='intersects')) > 1]
     logger.info('Joining %d carriageway strips and %d wide medians',
                 len(strips), len(links))
-    return strips + links
+    joined = unary_union(strips + links)
+
+    # A piece is at an end when the joined area stops just ahead of it.
+    shapely.prepare(joined)
+    beyond = shapely.points(centres + 2.0 * side)
+    ends = shapely.intersects(joined, middles) & ~shapely.intersects(joined, beyond)
+    half_width = normals[i][ends] * across[ends, None] / 2.0
+    mouth = centres[ends] + 2.0 * side[ends]
+    apex = centres[ends] - (headings[i][ends] * np.abs(across[ends, None])
+                            * _CARRIAGEWAY_TAPER_LENGTH)
+    wedges = shapely.polygons(
+        np.stack([mouth - half_width, mouth + half_width, apex], axis=1))
+    tapered = joined.difference(unary_union(wedges))
+    return [g for g in getattr(tapered, 'geoms', [tapered])
+            if g.geom_type == 'Polygon' and not g.is_empty]
 
 
 def _makeBufferedShape(lineStrings, thickness=14.0, minInnerPerimeter=200,

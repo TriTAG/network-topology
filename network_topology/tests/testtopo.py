@@ -199,6 +199,19 @@ class FullTestCase(unittest.TestCase):
         ]
         self.assertEqual(_carriagewayStrips(couplet, 60.0, 8.0), [])
 
+    def test_carriageway_gap_tapers_where_highway_splits(self):
+        # The median jumps from 40 m to 200 m, too wide to join, over 100 m.
+        lines = [
+            LineString([[0, 0], [2000, 0]]),
+            LineString([[2000, 200], [1100, 200], [1000, 40], [0, 40]]),
+        ]
+        strip = unary_union(_carriagewayStrips(lines, 60.0, 8.0))
+        self.assertTrue(strip.contains(Point(500, 20)))
+        tip = strip.bounds[2]
+        # Near its end the median is open in the middle but not at the sides.
+        self.assertFalse(strip.contains(Point(tip - 20, 20)))
+        self.assertTrue(strip.contains(Point(tip - 20, 2)))
+
     def test_carriageway_gap_leaves_loops_open(self):
         roundabout = LineString(Point(0, 0).buffer(25).exterior.coords)
         terminal = LineString([[500, 0], [620, 0], [620, 50], [500, 50], [500, 0]])
