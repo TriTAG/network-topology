@@ -59,6 +59,18 @@ def getNetworkTopology(lineStrings, thickness=14.0, splitAtTeriminals=None,
     return _simplifyGraph(skel_graph, turnThreshold, thickness / 100.0)
 
 
+# Morphological opening radius as a fraction of mergeGap (~2 mm at mergeGap=20 m)
+# used to strip sub-millimetre GEOS difference() boundary hair slivers before
+# measuring gap mean width.
+_SLIVER_OPEN_FRAC = 1e-4
+# Mean-width floor (as a fraction of mergeGap) separating genuine ultra-thin
+# corridor slits from zero-area floating-point overlay noise.
+_MIN_TRUE_GAP_WIDTH_FRAC = 1e-6
+# Small outward growth applied to accepted gap strips so they fuse cleanly with
+# adjacent corridors during unary_union.
+_FILL_FUSE_BUFFER = 0.01
+
+
 def _fillNarrowGaps(shape, mergeGap):
     """Fill long, narrow slivers between corridors that run side by side.
 
@@ -75,14 +87,27 @@ def _fillNarrowGaps(shape, mergeGap):
     if gaps.is_empty:
         return shape
     maxWidth = mergeGap / 4.0
+    sliver_eps = mergeGap * _SLIVER_OPEN_FRAC
+    min_gap_width = mergeGap * _MIN_TRUE_GAP_WIDTH_FRAC
     fill = []
     for g in getattr(gaps, 'geoms', [gaps]):
         if g.geom_type != 'Polygon' or g.area <= 0:
             continue
-        meanWidth = 2.0 * g.area / g.exterior.length
-        if meanWidth <= maxWidth:
-            # grow slightly so the filled strip fuses with both corridors
-            fill.append(g.buffer(0.01, join_style=2))
+        # GEOS difference() can attach zero-width snap-rounding hair slivers to
+        # wide gaps, inflating exterior.length and deflating 2*area/perimeter.
+        opened = g.buffer(-sliver_eps, join_style=2).buffer(
+            sliver_eps, join_style=2)
+        if opened.is_empty:
+            if 2.0 * g.area / g.exterior.length >= min_gap_width:
+                fill.append(g.buffer(_FILL_FUSE_BUFFER, join_style=2))
+            continue
+        for part in getattr(opened, 'geoms', [opened]):
+            if part.geom_type != 'Polygon' or part.area <= 0:
+                continue
+            meanWidth = 2.0 * part.area / part.exterior.length
+            if meanWidth <= maxWidth:
+                # grow slightly so the filled strip fuses with both corridors
+                fill.append(part.buffer(_FILL_FUSE_BUFFER, join_style=2))
     if not fill:
         return shape
     logger.info('Merging %d narrow corridor gaps', len(fill))
