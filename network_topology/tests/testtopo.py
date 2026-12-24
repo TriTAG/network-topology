@@ -14,6 +14,7 @@ from network_topology.topo import (
     GeoJSONDebugSink,
     MemoryDebugSink,
     PolygonMesh,
+    _carriagewayStrips,
     _fillNarrowGaps,
 )
 
@@ -129,6 +130,84 @@ class FullTestCase(unittest.TestCase):
         ]
         G = getNetworkTopology(lines, thickness=8.0, turnThreshold=90, mergeGap=24.0)
         self.assertEqual(len(G.edges()), 4)
+
+    @staticmethod
+    def _longEdges(G, minLength=200):
+        """Undirected edges longer than *minLength*, as geometries."""
+        return [d['geom'] for u, v, d in G.edges(data=True)
+                if u < v and d['length'] > minLength]
+
+    def test_carriageway_gap_joins_opposing_directions(self):
+        lines = [
+            LineString([[0, 0], [2000, 0]]),
+            LineString([[2000, 40], [0, 40]]),
+        ]
+        split = getNetworkTopology(lines, thickness=8.0, turnThreshold=90)
+        self.assertEqual(len(self._longEdges(split)), 2)
+
+        joined = getNetworkTopology(lines, thickness=8.0, turnThreshold=90,
+                                    carriagewayGap=60.0)
+        edges = self._longEdges(joined)
+        self.assertEqual(len(edges), 1)
+        midpoint = edges[0].interpolate(0.5, normalized=True)
+        self.assertAlmostEqual(midpoint.y, 20.0, delta=1.0)
+
+        too_far = getNetworkTopology(lines, thickness=8.0, turnThreshold=90,
+                                     carriagewayGap=30.0)
+        self.assertEqual(len(self._longEdges(too_far)), 2)
+
+    def test_carriageway_gap_ignores_lines_heading_the_same_way(self):
+        lines = [
+            LineString([[0, 0], [2000, 0]]),
+            LineString([[0, 40], [2000, 40]]),
+        ]
+        self.assertEqual(_carriagewayStrips(lines, 60.0, 8.0), [])
+
+    def test_carriageway_gap_leaves_two_way_street_beside_highway(self):
+        # Highway at y=0 and y=30, two-way frontage street at y=70.
+        lines = [
+            LineString([[0, 0], [2000, 0]]),
+            LineString([[2000, 30], [0, 30]]),
+            LineString([[0, 70], [2000, 70]]),
+            LineString([[2000, 73], [0, 73]]),
+        ]
+        G = getNetworkTopology(lines, thickness=8.0, turnThreshold=90,
+                               carriagewayGap=60.0)
+        ys = sorted(e.interpolate(0.5, normalized=True).y for e in self._longEdges(G))
+        self.assertEqual(len(ys), 2)
+        self.assertAlmostEqual(ys[0], 15.0, delta=1.0)
+        self.assertAlmostEqual(ys[1], 71.5, delta=1.0)
+
+    def test_carriageway_gap_spans_wide_median_between_joined_stretches(self):
+        def lens(width):
+            return [
+                LineString([[0, 0], [3000, 0]]),
+                LineString([[3000, 40], [2000, 40], [1700, width], [1300, width],
+                            [1000, 40], [0, 40]]),
+            ]
+        # Up to twice the gap stays one path; any wider splits and rejoins.
+        strips = unary_union(_carriagewayStrips(lens(100), 60.0, 8.0))
+        self.assertEqual(strips.geom_type, 'Polygon')
+        self.assertTrue(strips.contains(Point(1500, 50)))
+        strips = unary_union(_carriagewayStrips(lens(150), 60.0, 8.0))
+        self.assertEqual(strips.geom_type, 'MultiPolygon')
+
+        # The same wide median with no narrower stretch is a pair of streets.
+        couplet = [
+            LineString([[0, 0], [2000, 0]]),
+            LineString([[2000, 100], [0, 100]]),
+        ]
+        self.assertEqual(_carriagewayStrips(couplet, 60.0, 8.0), [])
+
+    def test_carriageway_gap_leaves_loops_open(self):
+        roundabout = LineString(Point(0, 0).buffer(25).exterior.coords)
+        terminal = LineString([[500, 0], [620, 0], [620, 50], [500, 50], [500, 0]])
+        self.assertEqual(_carriagewayStrips([roundabout, terminal], 60.0, 8.0), [])
+
+    def test_carriageway_gap_handles_empty_and_degenerate_lines(self):
+        self.assertEqual(_carriagewayStrips([], 60.0, 8.0), [])
+        self.assertEqual(
+            _carriagewayStrips([LineString([[1, 1], [1, 1]])], 60.0, 8.0), [])
 
     def test_merge_gap_ignores_boundary_hair_slivers_on_wide_gap(self):
         """Distant touching arcs must not cause GEOS hair slivers to fill a wide gap."""
