@@ -177,6 +177,55 @@ def _extract_ring(edge_graph, skip_degree_one=False):
     return ring
 
 
+def _undirected_edges(ring):
+    """Return the vertex-index edges of a closed ring as a set of sorted pairs."""
+    return {(a, b) if a < b else (b, a) for a, b in zip(ring, ring[1:] + ring[:1])}
+
+
+def _boundary_edges(triangles):
+    """Return the edges that belong to exactly one of the triangles."""
+    boundary = set()
+    for tri in triangles:
+        boundary ^= _undirected_edges([int(v) for v in tri])
+    return boundary
+
+
+def _retriangulate_with_holes(vertices, boundary):
+    """Triangulate a region bounded by several rings using only its boundary vertices.
+
+    A single polygon ring cannot represent a region with holes, so such regions
+    are split into triangles that keep every boundary edge.  Returns ``None``
+    when the boundary is not a set of disjoint simple rings.
+    """
+    boundary_graph = nx.Graph(sorted(boundary))
+    if any(degree != 2 for _, degree in boundary_graph.degree()):
+        return None
+    rings = [
+        _extract_ring(boundary_graph.subgraph(component))
+        for component in nx.connected_components(boundary_graph)
+    ]
+    ring_polys = [Polygon([vertices[v] for v in ring]) for ring in rings]
+    outer = max(range(len(rings)), key=lambda i: ring_polys[i].area)
+
+    global_ids = [v for ring in rings for v in ring]
+    local_ids = {v: i for i, v in enumerate(global_ids)}
+    sub_in = {
+        'vertices': [list(vertices[v]) for v in global_ids],
+        'segments': [[local_ids[a], local_ids[b]] for a, b in sorted(boundary)],
+    }
+    holes = [
+        ring_poly.representative_point()
+        for i, ring_poly in enumerate(ring_polys)
+        if i != outer
+    ]
+    if holes:
+        sub_in['holes'] = [[point.x, point.y] for point in holes]
+    sub_out = triangulate(sub_in, 'p')
+    if len(sub_out['vertices']) != len(global_ids):
+        return None
+    return [[global_ids[v] for v in tri] for tri in sub_out['triangles']]
+
+
 class PolygonMesh:
     """Planar polygon subdivision and dual adjacency graph derived from triangulation."""
 
@@ -216,6 +265,15 @@ class PolygonMesh:
                         shape_graph.add_edge(v1, v2)
 
             poly = _extract_ring(shape_graph, skip_degree_one=True)
+            cluster_tris = [list(res['triangles'][tri_idx]) for tri_idx in cluster]
+            boundary = _boundary_edges(cluster_tris)
+            if _undirected_edges(poly) != boundary:
+                # The cluster surrounds a hole, so one ring would drop the rest of its
+                # boundary and disconnect the polygons attached there.
+                polys.extend(
+                    _retriangulate_with_holes(res['vertices'], boundary) or cluster_tris
+                )
+                continue
             if len(poly) >= 4:
                 coords = [list(res['vertices'][v]) for v in poly]
                 poly_geom = Polygon(coords)

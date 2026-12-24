@@ -4,7 +4,9 @@ import os
 import tempfile
 import unittest
 
-from shapely.geometry import LineString, Point
+import networkx as nx
+from shapely.geometry import LineString, Point, Polygon
+from triangle import triangulate
 
 from network_topology import getNetworkTopology
 from network_topology.topo import GeoJSONDebugSink, MemoryDebugSink, PolygonMesh
@@ -149,6 +151,38 @@ class FullTestCase(unittest.TestCase):
         for node in skeleton.nodes():
             self.assertIsInstance(node, int)
             self.assertGreaterEqual(node, 0)
+
+    def test_mesh_stays_connected_around_hole_in_wide_area(self):
+        """Interior vertices that surround a hole must not cut off the outer boundary."""
+        hole = [[12, 12], [18, 12], [18, 18], [12, 18]]
+        # A wide square with one narrow corridor leaving on each side.
+        outer = [
+            [0, 0], [30, 0], [30, 14], [60, 14], [60, 16], [30, 16],
+            [30, 30], [0, 30], [0, 16], [-30, 16], [-30, 14], [0, 14],
+        ]
+        for rings in ([hole, outer], [outer, hole]):
+            vertices, segments = [], []
+            for ring in rings:
+                start = len(vertices)
+                vertices.extend(ring)
+                segments.extend(
+                    [start + i, start + (i + 1) % len(ring)] for i in range(len(ring))
+                )
+            triangles = triangulate(
+                {'vertices': vertices, 'segments': segments, 'holes': [[15, 15]]}, 'pq0Da4i'
+            )
+            self.assertIn(0, triangles['vertex_markers'])
+
+            mesh = PolygonMesh.from_triangulation(triangles, thickness=2.0)
+
+            area = sum(
+                Polygon([triangles['vertices'][v] for v in ring]).area
+                for ring in mesh.polygon_rings()
+            )
+            self.assertAlmostEqual(area, 30 * 30 - 6 * 6 + 2 * 30 * 2)
+            skeleton = mesh.build_skeleton()
+            self.assertTrue(nx.is_connected(skeleton))
+            self.assertEqual(len(nx.cycle_basis(skeleton)), 1, 'hole should stay one loop')
 
     def test_logger_does_not_attach_stream_handler(self):
         logger = logging.getLogger('network-topology')
